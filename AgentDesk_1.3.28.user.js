@@ -3566,7 +3566,7 @@
       if (job.manualCapturePending) card.append(make('div', { className: 'ad-hint', text: 'Пакет не будет считаться завершённым, пока не будет обнаружена ручная отправка или ты не отменишь поручение. AgentDesk не отправляет этот текст повторно автоматически.' }));
       const actions = make('div', { className: 'ad-row ad-job-actions' });
       const blockingJob = job.queueBlockedBy ? getState().jobs.find(item => item.id === job.queueBlockedBy) : null;
-      if (blockingJob) actions.append(btn('Отменить блокирующее задание', () => {
+      if (blockingJob && !isJobTerminal(blockingJob)) actions.append(btn('Отменить блокирующее задание', () => {
         if (!confirm(`Отменить блокирующее задание «${blockingJob.title}» и разблокировать очередь?`)) return;
         cancelJob(blockingJob.id);
         scheduleNextQueuedProviderJob(job.provider, 0);
@@ -5492,7 +5492,7 @@
         deferProviderJob(taskId, `${PROVIDERS[providerName]?.label || providerName}: ${busyNotice}`);
         return;
       }
-      if (providerIsGenerating()) {
+      if (providerIsGenerating({ includeAriaBusy: false })) {
         deferProviderJob(taskId, `${PROVIDERS[providerName]?.label || providerName} генерирует другой ответ`);
         return;
       }
@@ -5616,7 +5616,7 @@
       /A message is being generated,\s*please try again later\.?/i,
       /A message is already being generated[,.:;\s]+please try again later\.?/i,
       /another message is being generated[,.:;\s]+try again later\.?/i,
-      /сообщени[ея]\s+(?:уже\s+)?генерирую[тся]+/i,
+      /(?:сообщени[ея]|ответ|запрос)\s+(?:уже\s+)?(?:генериру[её]т(?:ся)?|обрабатыва[её]т(?:ся)?)/i,
       /подождите\s+несколько\s+секунд/i,
       /正在生成消息[，,。\s]*请稍后再试/,
       /消息正在生成[，,。\s]*请稍后再试/
@@ -5633,10 +5633,10 @@
     const responseMatch = match(responseText);
     if (responseMatch) return responseMatch;
     const selectors = [
-      '[role="alert"]', '[aria-live="assertive"]', '[aria-live="polite"]',
-      '[data-state="error"]', '[class*="toast"]', '[class*="Toast"]',
-      '[class*="notification"]', '[class*="Notification"]',
-      '[class*="error-message"]', '[class*="errorMessage"]'
+      '[role="alert"]', '[role="status"]', '[aria-live="assertive"]', '[aria-live="polite"]',
+      '[data-state="error"]', '[class*="toast" i]', '[data-testid*="toast" i]',
+      '[class*="notification" i]', '[class*="snackbar" i]',
+      '[class*="error-message" i]', '[class*="errorMessage" i]'
     ];
     const nodes = queryProviderElements(selectors);
     for (let index = nodes.length - 1; index >= 0; index--) {
@@ -5646,11 +5646,6 @@
       if (rect && (rect.width <= 0 || rect.height <= 0)) continue;
       const found = match(providerNodeText(node));
       if (found) return found;
-    }
-    const bodyText = text(document.body?.innerText || document.body?.textContent || '').replace(/\s+/g, ' ').slice(0, 20000);
-    for (const pattern of patterns) {
-      const found = bodyText.match(pattern);
-      if (found) return found[0];
     }
     return '';
   }
@@ -5677,12 +5672,14 @@
     return true;
   }
 
-  function providerIsGenerating() {
+  function providerIsGenerating(options = {}) {
+    const includeAriaBusy = options.includeAriaBusy !== false;
     const exactGeneratingLabels = /^(?:stop generating|stop generation|stop response|stop generating response|cancel generation|cancel response|остановить генерацию|остановить ответ|прервать генерацию|прервать ответ|停止生成|停止回答)$/i;
     const shortStopLabels = /^(?:stop|остановить)$/i;
     const selectors = [
       'button[aria-label]', 'button[title]', 'button[data-testid]', 'button[data-test-id]',
-      '[role="button"][aria-label]', '[data-state="generating"]', '[aria-busy="true"]'
+      '[role="button"][aria-label]', '[data-state="generating"]',
+      ...(includeAriaBusy ? ['[aria-busy="true"]'] : [])
     ];
     // Search the page because some sites place the active stop control beside
     // the latest answer rather than inside the composer form. Exact labels avoid
@@ -5694,7 +5691,7 @@
         if (isInsideProviderHelper(node)) continue;
         const rect = node.getBoundingClientRect?.();
         if (rect && (rect.width <= 0 || rect.height <= 0)) continue;
-        if (node.getAttribute?.('aria-busy') === 'true' || node.getAttribute?.('data-state') === 'generating') return true;
+        if ((includeAriaBusy && node.getAttribute?.('aria-busy') === 'true') || node.getAttribute?.('data-state') === 'generating') return true;
         const label = [node.getAttribute?.('aria-label'), node.getAttribute?.('title'), node.getAttribute?.('data-testid'), node.getAttribute?.('data-test-id')]
           .filter(Boolean).join(' ').replace(/[_-]+/g, ' ').trim();
         if (exactGeneratingLabels.test(label)) return true;
