@@ -3553,6 +3553,8 @@
     const contextLabel = profile ? `Профиль: ${profile.name}` : `Провайдер: ${PROVIDERS[job.provider]?.label || job.provider}`;
     const contextPreview = job.prompt.replace(/\s+/g, ' ').slice(0, 140);
     card.append(make('div', { className: 'ad-job-meta', text: `Контекст: ${contextLabel} · ${contextPreview}${job.prompt.length > 140 ? '…' : ''}` }));
+    if (job.queueBlockedReason) card.append(make('div', { className: 'ad-hint', text: job.queueBlockedReason }));
+    if (job.queueNotice) card.append(make('div', { className: 'ad-hint', text: `Ожидание: ${job.queueNotice}` }));
     if (compact && job.response) {
       const preview = job.response.length > 260 ? `${job.response.slice(0, 260)}…` : job.response;
       card.append(make('div', { className: 'ad-job-response-preview', text: preview }));
@@ -3563,6 +3565,12 @@
       if (job.error) card.append(make('div', { className: 'ad-hint', text: job.manualCapturePending ? `Автоматическая отправка не подтверждена: ${job.error}` : `Ошибка: ${job.error}` }));
       if (job.manualCapturePending) card.append(make('div', { className: 'ad-hint', text: 'Пакет не будет считаться завершённым, пока не будет обнаружена ручная отправка или ты не отменишь поручение. AgentDesk не отправляет этот текст повторно автоматически.' }));
       const actions = make('div', { className: 'ad-row ad-job-actions' });
+      const blockingJob = job.queueBlockedBy ? getState().jobs.find(item => item.id === job.queueBlockedBy) : null;
+      if (blockingJob) actions.append(btn('Отменить блокирующее задание', () => {
+        if (!confirm(`Отменить блокирующее задание «${blockingJob.title}» и разблокировать очередь?`)) return;
+        cancelJob(blockingJob.id);
+        scheduleNextQueuedProviderJob(job.provider, 0);
+      }, 'secondary small'));
       if (job.provider === 'ollama' && !isJobTerminal(job)) actions.append(btn('Запустить', () => runOllamaJob(job.id), 'secondary small'));
       if (job.provider !== 'ollama' && !isJobTerminal(job)) actions.append(btn(job.openRequestedAt ? 'Открыть ещё раз' : 'Открыть чат', () => openProviderTab(job.id, true), 'secondary small'));
       actions.append(btn('Контекст', () => showPrompt(job.id), 'quiet small'));
@@ -4005,9 +4013,15 @@
       const providerJobs = (s.jobs || []).filter(job => job.provider === name);
       if (providerJobs.some(providerJobOccupiesSlot)) return;
       const next = providerJobs
-        .filter(job => job.status === 'queued')
+        .filter(job => job.status === 'queued' && Number(job.providerCooldownUntil || 0) <= now())
         .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))[0];
-      if (!next) return;
+      if (!next) {
+        const waiting = providerJobs
+          .filter(job => job.status === 'queued' && Number(job.providerCooldownUntil || 0) > now())
+          .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))[0];
+        if (waiting) scheduleNextQueuedProviderJob(provider, Math.max(1000, Number(waiting.providerCooldownUntil) - now()));
+        return;
+      }
       recordDiagnosticEvent('provider_queue_dequeued', {
         jobId: next.id, provider: name, status: 'opening',
         message: `Свободный слот ${name}: запускаю следующее поручение «${next.title}».`
@@ -4015,6 +4029,43 @@
       openProviderTab(next.id);
     }, wait);
     providerQueueTimers.set(name, timer);
+    return true;
+  }
+
+  function deferProviderJob(taskId, reason, cooldownMs = PROVIDER_BUSY_COOLDOWN_MS) {
+    const job = getState().jobs.find(item => item.id === taskId);
+    if (!job || ['completed', 'cancelled', 'archived'].includes(job.status)) return false;
+    const deferCount = Number(job.deferCount || 0) + 1;
+    if (job.provider !== 'ollama') {
+      closeJobTab(taskId);
+      stopProviderResponseCapture();
+      if (providerCaptureState?.taskId === taskId) providerCaptureState = null;
+    }
+    if (deferCount > 3) {
+      setJobError(taskId, `Провайдер остаётся занятым после ${deferCount - 1} отложенных попыток: ${reason}. Автоматический повтор остановлен.`, { providerCooldownMs: cooldownMs });
+      return false;
+    }
+    updateState(next => {
+      const target = next.jobs.find(item => item.id === taskId);
+      if (target) {
+        target.status = 'queued';
+        target.stage = 'queued';
+        target.queueNotice = text(reason).slice(0, 240);
+        target.deferCount = deferCount;
+        target.providerCooldownUntil = now() + cooldownMs;
+        target.openRequestedAt = 0;
+        target.openedAt = 0;
+        target.providerReadyAt = 0;
+        target.promptInsertedAt = 0;
+        target.sendRequestedAt = 0;
+        target.updatedAt = now();
+      }
+      next.lastHumanStatus = `${PROVIDERS[job.provider]?.label || job.provider}: задание отложено без клика отправки. Причина: ${reason}`;
+    });
+    persistJobSnapshot(taskId);
+    recordDiagnosticEvent('provider_job_deferred', { jobId: taskId, provider: job.provider, status: 'queued', message: `${reason}; попытка ${deferCount}/3.` });
+    scheduleNextQueuedProviderJob(job.provider, cooldownMs);
+    saveStatus(`${PROVIDERS[job.provider]?.label || job.provider}: задание отложено на ${Math.round(cooldownMs / 1000)} секунд, повторный клик не выполнялся.`);
     return true;
   }
 
@@ -4041,8 +4092,22 @@
       return;
     }
     if (job.provider !== 'ollama') {
+      const cooldownRemaining = Number(job.providerCooldownUntil || 0) - now();
+      if (cooldownRemaining > 0) {
+        saveStatus(`${PROVIDERS[job.provider]?.label || job.provider} занят. «${job.title}» отложено ещё на ${Math.ceil(cooldownRemaining / 1000)} секунд.`);
+        scheduleNextQueuedProviderJob(job.provider, cooldownRemaining);
+        return;
+      }
       const slotOwner = s.jobs.find(item => item.id !== jobId && item.provider === job.provider && providerJobOccupiesSlot(item));
       if (slotOwner) {
+        updateState(next => {
+          const target = next.jobs.find(item => item.id === jobId);
+          if (target) {
+            target.queueBlockedBy = slotOwner.id;
+            target.queueBlockedReason = `Ожидает освобождения слота ${PROVIDERS[job.provider]?.label || job.provider}: «${slotOwner.title}» (${statusLabel(slotOwner)})`;
+            target.updatedAt = now();
+          }
+        }, false);
         saveStatus(`${PROVIDERS[job.provider]?.label || job.provider} уже выполняет «${slotOwner.title}». «${job.title}» останется в очереди до освобождения слота.`);
         return;
       }
@@ -4083,6 +4148,9 @@
         if (target) {
           if (!['sent', 'completed', 'cancelled', 'archived'].includes(target.status)) target.status = 'opening';
           target.stage = 'prepared';
+          target.queueBlockedBy = '';
+          target.queueBlockedReason = '';
+          target.queueNotice = '';
           target.openRequestedAt = now(); target.tabHandleAvailable = Boolean(tabHandle); target.updatedAt = now();
         }
         next.lastHumanStatus = `Браузеру отправлена команда открыть ${provider.label}. Ожидаю автоматическую отправку поручения.`;
@@ -5419,6 +5487,15 @@
         setJobError(taskId, 'Поле ввода изменилось до отправки. AgentDesk не отправил другой текст.');
         return;
       }
+      const busyNotice = providerBusyNoticeText();
+      if (busyNotice) {
+        deferProviderJob(taskId, `${PROVIDERS[providerName]?.label || providerName}: ${busyNotice}`);
+        return;
+      }
+      if (providerIsGenerating()) {
+        deferProviderJob(taskId, `${PROVIDERS[providerName]?.label || providerName} генерирует другой ответ`);
+        return;
+      }
       const sendAction = findProviderSendAction();
       if (!sendAction) {
         if (attemptsLeft > 0 && now() - requestStartedAt < 10000) {
@@ -6106,7 +6183,7 @@
         // A queued task behind an earlier task for the same provider is intentional.
         // Do not let the generic watchdog fail it while that provider slot is occupied.
         if (earlierProviderJobPending) continue;
-        limit = 120000; since = Number(job.createdAt || 0);
+        limit = 120000; since = Number(job.providerCooldownUntil || job.updatedAt || job.createdAt || 0);
         reason = 'Поручение осталось в очереди и не было запущено за 2 минуты.';
       } else if (job.status === 'opening') {
         limit = 110000; since = Number(job.openRequestedAt || job.updatedAt || 0);
