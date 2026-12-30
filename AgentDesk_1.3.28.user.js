@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AgentDesk — браузерные субагенты
 // @namespace    local.agentdesk
-// @version      1.3.29
+// @version      1.3.30
 // @description  Координатор специалистов: epoch-отмена, SPA-восстановление, понятный контекст и безопасные вкладки.
 // @author       AgentDesk
 // @match        https://chatgpt.com/*
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.3.29'; // 1.3.29: lifecycle validation, provider adapters, monitoring, and bounded recovery.
+  const VERSION = '1.3.30';
   const STORE_KEY = 'agentdesk.shared.v1';
   const JOB_STORE_PREFIX = 'agentdesk.job.v1.';
   const BATCH_RETURN_RECEIPT_PREFIX = 'agentdesk.batch.returned.v1.';
@@ -81,18 +81,20 @@
         autoContinueGPT: false,
         allowAgentFollowups: true,
         autoIterateAgents: false,
+        autoQualityReview: true,
         maxGPTIterations: 2,
         maxAgentRounds: 2,
         maxAgentIterations: 3,
         maxAutoGPTMessages: 4,
+        maxAutoSends: 12,
         localModel: 'qwen2.5-coder:0.5b',
         ollamaUrl: OLLAMA_URL,
         maxOutput: 1800,
         panel: { width: 390, height: 610, left: null, top: null }
       },
       project: { name: '', requirements: '', context: '', includeContext: true },
-      workflow: { id: '', active: false, mode: 'agents', agentRounds: 0, gptIterations: 0, autoMessages: 0, pendingPrompt: '', status: 'idle', startedAt: 0 },
-      automation: { returnedBatchIds: [], returnedBatchRevisions: {}, returningBatchIds: [], returningSince: {}, failedReturnBatchIds: [], batchRevisions: {}, batchReturnAttempts: {} },
+      workflow: { id: '', active: false, mode: 'agents', agentRounds: 0, gptIterations: 0, autoMessages: 0, autoSends: 0, pendingPrompt: '', status: 'idle', startedAt: 0 },
+      automation: { returnedBatchIds: [], returnedBatchRevisions: {}, returningBatchIds: [], returningSince: {}, failedReturnBatchIds: [], batchRevisions: {}, batchReturnAttempts: {}, autoSendCounts: {} },
       jobs: [],
       agentProfiles: [],
       processedCommandIds: [],
@@ -100,7 +102,7 @@
       currentBatchId: '',
       lastCommandId: '',
       lastHumanStatus: 'Готов к работе. Напиши задачу в ChatGPT как обычно.',
-      diagnostics: { chatAttachedAt: 0, lastScanAt: 0, assistantCount: 0, candidateCount: 0, commandAt: 0, commandSummary: '', lastScanMessage: 'Ожидаю ответ ChatGPT.', providerAttachedAt: 0, providerName: '', providerTaskId: '', providerInspection: null, events: [] },
+      diagnostics: { chatAttachedAt: 0, lastScanAt: 0, assistantCount: 0, candidateCount: 0, commandAt: 0, commandSummary: '', lastScanMessage: 'Ожидаю ответ ChatGPT.', providerAttachedAt: 0, providerName: '', providerTaskId: '', providerInspection: null, providerInspectionTaskId: '', providerSendVerification: null, providerSendVerificationTaskId: '', providerSendMethodTaskId: '', providerPromptMatchTaskId: '', events: [] },
       lastUpdated: now()
     };
   }
@@ -148,7 +150,7 @@
       },
       project: { ...base.project, ...(input.project || {}) },
       workflow: { ...base.workflow, ...(input.workflow || {}) },
-      automation: { ...base.automation, ...(input.automation || {}), returnedBatchIds: Array.isArray(input.automation?.returnedBatchIds) ? input.automation.returnedBatchIds : [], returnedBatchRevisions: input.automation?.returnedBatchRevisions && typeof input.automation.returnedBatchRevisions === 'object' ? input.automation.returnedBatchRevisions : {}, returningBatchIds: Array.isArray(input.automation?.returningBatchIds) ? input.automation.returningBatchIds : [], returningSince: input.automation?.returningSince && typeof input.automation.returningSince === 'object' ? input.automation.returningSince : {}, failedReturnBatchIds: Array.isArray(input.automation?.failedReturnBatchIds) ? input.automation.failedReturnBatchIds : [], batchRevisions: input.automation?.batchRevisions && typeof input.automation.batchRevisions === 'object' ? input.automation.batchRevisions : {}, batchReturnAttempts: input.automation?.batchReturnAttempts && typeof input.automation.batchReturnAttempts === 'object' ? input.automation.batchReturnAttempts : {} },
+      automation: { ...base.automation, ...(input.automation || {}), returnedBatchIds: Array.isArray(input.automation?.returnedBatchIds) ? input.automation.returnedBatchIds : [], returnedBatchRevisions: input.automation?.returnedBatchRevisions && typeof input.automation.returnedBatchRevisions === 'object' ? input.automation.returnedBatchRevisions : {}, returningBatchIds: Array.isArray(input.automation?.returningBatchIds) ? input.automation.returningBatchIds : [], returningSince: input.automation?.returningSince && typeof input.automation.returningSince === 'object' ? input.automation.returningSince : {}, failedReturnBatchIds: Array.isArray(input.automation?.failedReturnBatchIds) ? input.automation.failedReturnBatchIds : [], batchRevisions: input.automation?.batchRevisions && typeof input.automation.batchRevisions === 'object' ? input.automation.batchRevisions : {}, batchReturnAttempts: input.automation?.batchReturnAttempts && typeof input.automation.batchReturnAttempts === 'object' ? input.automation.batchReturnAttempts : {}, autoSendCounts: input.automation?.autoSendCounts && typeof input.automation.autoSendCounts === 'object' ? input.automation.autoSendCounts : {} },
       jobs: Array.isArray(input.jobs) ? input.jobs.map(normalizeJob) : [],
       agentProfiles: Array.isArray(input.agentProfiles) ? input.agentProfiles.filter(profile => profile && typeof profile.id === 'string' && typeof profile.provider === 'string').slice(-40) : [],
       processedCommandIds: Array.isArray(input.processedCommandIds) ? input.processedCommandIds.slice(-300) : [],
@@ -269,7 +271,76 @@
     }
   }
 
+  function workflowHasActiveJobs(next, workflowId) {
+    return (next.jobs || []).some(job => job.workflowId === workflowId && !isJobTerminal(job));
+  }
+
+  function settleWorkflowDraft(next) {
+    const workflow = next?.workflow;
+    if (!workflow?.active || workflow.mode === 'self' || !next.currentBatchId) return;
+    const batchJobs = (next.jobs || []).filter(job => job.batchId === next.currentBatchId && job.workflowId === workflow.id);
+    if (!batchJobs.length || !isBatchTerminal(batchJobs)) return;
+    if (workflowHasActiveJobs(next, workflow.id)) return;
+    workflow.active = false;
+    workflow.status = 'batch-complete';
+    workflow.pendingPrompt = '';
+  }
+
+  function autoSendLimit() {
+    const configured = Number(getState().settings?.maxAutoSends);
+    return Number.isFinite(configured) ? Math.max(0, Math.min(20, Math.floor(configured))) : 12;
+  }
+
+  function autoSendCount(workflowId) {
+    const s = getState();
+    const id = text(workflowId || s.workflow?.id || 'legacy');
+    return Math.max(0, Number(s.automation?.autoSendCounts?.[id] || 0) || 0);
+  }
+
+  function autoSendAvailable(workflowId) {
+    return autoSendCount(workflowId) < autoSendLimit();
+  }
+
+  function claimAutoSend(workflowId, kind = 'internal', jobId = '') {
+    const s = getState();
+    const id = text(workflowId || s.workflow?.id || 'legacy');
+    const count = autoSendCount(id);
+    const limit = autoSendLimit();
+    if (count >= limit) {
+      updateState(next => {
+        next.automation.autoSendCounts = { ...(next.automation.autoSendCounts || {}), [id]: count };
+        if (next.workflow?.id === id) {
+          next.workflow.active = false;
+          next.workflow.status = 'auto-send-limit';
+          next.workflow.pendingPrompt = '';
+        }
+        next.lastHumanStatus = `Достигнут общий лимит дополнительных автоотправок (${limit}). Ручная отправка доступна.`;
+      }, false);
+      return false;
+    }
+    const nextCount = count + 1;
+    updateState(next => {
+      next.automation.autoSendCounts = { ...(next.automation.autoSendCounts || {}), [id]: nextCount };
+      if (next.workflow?.id === id) next.workflow.autoSends = nextCount;
+    }, false);
+    recordDiagnosticEvent('auto_send_claimed', { jobId, status: text(kind).slice(0, 40), message: `Дополнительная автоотправка ${nextCount}/${limit}.` });
+    return true;
+  }
+
+  function releaseAutoSend(workflowId) {
+    const s = getState();
+    const id = text(workflowId || s.workflow?.id || 'legacy');
+    const count = autoSendCount(id);
+    if (count <= 0) return;
+    const nextCount = count - 1;
+    updateState(next => {
+      next.automation.autoSendCounts = { ...(next.automation.autoSendCounts || {}), [id]: nextCount };
+      if (next.workflow?.id === id) next.workflow.autoSends = nextCount;
+    }, false);
+  }
+
   function saveState(next) {
+    settleWorkflowDraft(next || state);
     state = normalizeState(next || state);
     state.lastUpdated = now();
     const jobsRevision = jobsRevisionKey(state.jobs);
@@ -288,6 +359,7 @@
     const current = getState();
     const draft = clone(current);
     mutator(draft);
+    settleWorkflowDraft(draft);
     if (!refresh) {
       state = normalizeState(draft);
       state.lastUpdated = now();
@@ -431,7 +503,11 @@
       lifecycleRevision: Number(job.lifecycleRevision || 0),
       lastTransition: Array.isArray(job.lifecycleHistory) ? job.lifecycleHistory[job.lifecycleHistory.length - 1] || null : null
     });
-    const inspection = d.providerInspection && typeof d.providerInspection === 'object' ? d.providerInspection : null;
+    const currentProviderTaskId = text(d.providerTaskId || providerTaskId);
+    const inspection = currentProviderTaskId && d.providerInspectionTaskId === currentProviderTaskId && d.providerInspection && typeof d.providerInspection === 'object' ? d.providerInspection : null;
+    const sendVerification = currentProviderTaskId && d.providerSendVerificationTaskId === currentProviderTaskId ? d.providerSendVerification || null : null;
+    const sendMethodMatches = Boolean(currentProviderTaskId && d.providerSendMethodTaskId === currentProviderTaskId);
+    const promptMatchMatches = Boolean(currentProviderTaskId && d.providerPromptMatchTaskId === currentProviderTaskId);
     const report = {
       report: 'AgentDesk diagnostic report',
       version: VERSION,
@@ -445,7 +521,8 @@
         active: Boolean(s.workflow?.active),
         agentRounds: `${Number(s.workflow?.agentRounds || 0)}/${Number(s.settings?.maxAgentRounds || 0)}`,
         gptIterations: `${Number(s.workflow?.gptIterations || 0)}/${Number(s.settings?.maxGPTIterations || 0)}`,
-        autoMessages: `${Number(s.workflow?.autoMessages || 0)}/${Number(s.settings?.maxAutoGPTMessages || 0)}`
+        autoMessages: `${Number(s.workflow?.autoMessages || 0)}/${Number(s.settings?.maxAutoGPTMessages || 0)}`,
+        autoSends: `${autoSendCount(s.workflow?.id)}/${autoSendLimit()}`
       },
       configuration: {
         mode: text(s.settings?.mode),
@@ -453,7 +530,9 @@
         providers: Object.entries(s.settings?.providers || {}).filter(([, enabled]) => enabled).map(([name]) => name),
         autoOpenTabs: s.settings?.autoOpenTabs !== false,
         autoNotifyCompletion: s.settings?.autoNotifyCompletion !== false,
-        autoSendResultsToChatGPT: Boolean(s.settings?.autoSendResultsToChatGPT)
+        autoSendResultsToChatGPT: Boolean(s.settings?.autoSendResultsToChatGPT),
+        autoQualityReview: s.settings?.autoQualityReview !== false,
+        maxAutoSends: autoSendLimit()
       },
       lastHumanStatus: text(s.lastHumanStatus).slice(0, 300),
       currentBatch: {
@@ -475,18 +554,20 @@
         candidateCount: Number(d.candidateCount || 0),
         providerAttachedAt: d.providerAttachedAt ? new Date(d.providerAttachedAt).toISOString() : '',
         providerName: text(d.providerName),
-        providerTaskIdSuffix: text(d.providerTaskId).slice(-10),
-        providerSendMethod: text(d.providerSendMethod),
-        providerSendAt: d.providerSendAt ? new Date(d.providerSendAt).toISOString() : '',
+        providerTaskIdSuffix: currentProviderTaskId.slice(-10),
+        providerSendMethod: sendMethodMatches ? text(d.providerSendMethod) : '',
+        providerSendAt: sendMethodMatches && d.providerSendAt ? new Date(d.providerSendAt).toISOString() : '',
         providerComposerInsertMode: text(d.providerComposerInsertMode),
         providerComposerInsertOk: d.providerComposerInsertOk == null ? null : Boolean(d.providerComposerInsertOk),
         providerComposerInsertNote: text(d.providerComposerInsertNote).slice(0, 220),
-        providerManualCapturePending: (s.jobs || []).some(job => job.manualCapturePending && !isJobTerminal(job)),
-        providerSendVerification: d.providerSendVerification || null,
-        providerPromptMatchMethod: text(d.providerPromptMatchMethod),
+        providerManualCapturePending: (s.jobs || []).some(job => job.batchId === s.currentBatchId && job.manualCapturePending && !isJobTerminal(job)),
+        providerSendVerification: sendVerification,
+        providerSendVerificationTaskIdSuffix: sendVerification ? text(d.providerSendVerificationTaskId).slice(-10) : '',
+        providerPromptMatchMethod: promptMatchMatches ? text(d.providerPromptMatchMethod) : '',
         lastComposerInsertMode: text(d.lastComposerInsertMode),
         lastComposerInsertOk: d.lastComposerInsertOk ?? null,
         providerInspection: inspection,
+        providerInspectionTaskIdSuffix: inspection ? text(d.providerInspectionTaskId).slice(-10) : '',
         providerBusyNotice: text(d.providerBusyNotice).slice(0, 180),
         providerBusyDetectedAt: d.providerBusyDetectedAt ? new Date(d.providerBusyDetectedAt).toISOString() : '',
         lastSendButtonInspection
@@ -712,7 +793,7 @@
     const profileSignature = stableHash(JSON.stringify((s.agentProfiles || []).filter(profile => profile.enabled !== false)
       .map(profile => ({ id: profile.id, provider: profile.provider, name: profile.name, instructions: profile.instructions, isDefault: Boolean(profile.isDefault) }))
       .sort((a, b) => String(a.id).localeCompare(String(b.id)))));
-    return `Mode=${run.mode}; depth=${run.depth}; enabled=${run.providers.join(',') || 'none'}; independent_review=${run.independentReview && independentPossible ? 'on' : 'off'}; auto_open=${run.autoOpenTabs ? 'on' : 'off'}; completion_notice=${run.autoNotifyCompletion !== false ? 'on' : 'off'}; auto_review=${run.autoReview ? 'on' : 'off'}; agent_profiles=${profileSignature}.`;
+    return `Mode=${run.mode}; depth=${run.depth}; enabled=${run.providers.join(',') || 'none'}; independent_review=${run.independentReview && independentPossible ? 'on' : 'off'}; auto_open=${run.autoOpenTabs ? 'on' : 'off'}; completion_notice=${run.autoNotifyCompletion !== false ? 'on' : 'off'}; auto_review=${run.autoReview ? 'on' : 'off'}; auto_send_limit=${autoSendLimit()}; quality_review=${s.settings.autoQualityReview !== false ? 'on' : 'off'}; agent_profiles=${profileSignature}.`;
   }
 
   function updateSettingsAndCurrentWorkflow(mutator, options = {}) {
@@ -843,16 +924,18 @@
       `${INTERNAL_MARKER}. AgentDesk browser coordinator protocol v1.3.`,
       DIRECTIVE_PROTOCOL,
       directiveConfigLine(s),
-      `WORKFLOW_ID=${workflow.id || 'not-started'}; agent_round=${workflow.agentRounds || 0}/${s.settings.maxAgentRounds}; gpt_iteration=${workflow.gptIterations || 0}/${s.settings.maxGPTIterations}; auto_gpt_messages=${workflow.autoMessages || 0}/${s.settings.maxAutoGPTMessages}.`,
+      `WORKFLOW_ID=${workflow.id || 'not-started'}; agent_round=${workflow.agentRounds || 0}/${s.settings.maxAgentRounds}; gpt_iteration=${workflow.gptIterations || 0}/${s.settings.maxGPTIterations}; auto_gpt_messages=${workflow.autoMessages || 0}/${s.settings.maxAutoGPTMessages}; auto_sends=${autoSendCount(workflow.id)}/${autoSendLimit()}.`,
       'Answer the user normally in the user language. Never make the whole response JSON.'
     ];
     lines.push(`DISPATCH ID RULE: Every dispatch must copy workflow_id exactly from this current directive: ${workflow.id || 'not-started'}. Never generate a new workflow_id, guess one, copy an ID from an old diagnostic, or reuse an ID from another conversation. The workflow_id is for AgentDesk; task.prompt is the separate instruction sent to the external executor.`);
     lines.push('COORDINATOR / EXECUTOR BOUNDARY: You are ChatGPT, the coordinator. The external provider receives only task.prompt plus its saved profile role; it does not see this directive, this ChatGPT conversation, attachments, memory, or other agents. Write task.prompt as a complete self-contained instruction addressed directly to that specialist. Never tell the executor to dispatch agents or follow AgentDesk protocol unless the task is specifically to audit AgentDesk.');
     lines.push('MODE SEMANTICS: Mode=auto means delegate only when an external specialist materially improves the result; it does NOT mean dispatch for every message. Mode=on means dispatch at least one narrow task for every substantive request. Explicit user requests to test, launch, or retry an agent are always a reason to dispatch one minimal test task even in auto mode. Mode=off forbids dispatch. Never confuse the auto mode with automatic sending/collecting of provider replies; those are separate settings.');
     lines.push('COORDINATOR CHECKLIST: Before composing a dispatch, read the newest directive in the current user turn, copy its exact WORKFLOW_ID, verify agent_round is below the limit, use only enabled providers, and check whether this conversation already has an active batch. Never reuse IDs or create a replacement ID. If an active batch is still running, do not start a parallel batch unless the user explicitly asks for a targeted follow-up and a round remains.');
+    lines.push(`AUTOMATIC SEND BUDGET: ${autoSendCount(workflow.id)}/${autoSendLimit()} additional automatic sends used. Count provider follow-ups and automatic ChatGPT messages together. Do not exceed the limit; leave the next action for manual sending when it is exhausted.`);
+    lines.push(`QUALITY GATE: technical warnings are sent back for a bounded correction only while autoQualityReview is ${s.settings.autoQualityReview !== false ? 'on' : 'off'}; never exceed maxAgentIterations or the automatic-send budget. Do not present needs_review text as a final result.`);
     lines.push('TEST AND STATUS RULE: For a user-requested connectivity test, create exactly one small task with a unique plain-text marker and a verifiable short answer. Do not claim that a task was sent or that a provider replied until AgentDesk confirms it. After dispatch, wait for the AgentDesk batch result; do not generate another dispatch merely because the user reports a delayed reply. Diagnose the existing job/diagnostic data first.');
     const directiveBatchJobs = s.currentBatchId ? s.jobs.filter(job => job.batchId === s.currentBatchId) : [];
-    const directiveBatchPending = directiveBatchJobs.filter(job => !['completed', 'error', 'cancelled', 'archived'].includes(job.status));
+    const directiveBatchPending = directiveBatchJobs.filter(job => !isJobTerminal(job));
     lines.push(`CURRENT BATCH STATE: ${directiveBatchJobs.length ? `${directiveBatchPending.length ? 'active' : 'terminal'}; ${directiveBatchJobs.length} jobs; ${directiveBatchPending.length} still running; ${directiveBatchJobs.filter(job => job.status === 'completed' && text(job.response)).length} saved answers.` : 'no current batch.'}`);
     if (directiveBatchPending.length) lines.push('ACTIVE-BATCH GUARD: Do not dispatch a second batch while the current batch is still running. For a user-requested retry, first diagnose the existing job; dispatch only a narrowly scoped follow-up if it will not duplicate an already-sent request.');
     const savedProfiles = (s.agentProfiles || []).filter(profile => profile.enabled !== false);
@@ -1012,14 +1095,11 @@
       ? (s.jobs || []).filter(job => job.workflowId === previousWorkflow.id && job.batchId === s.currentBatchId)
       : [];
     const currentWorkflowBatchSettled = !currentWorkflowBatch.length || isBatchTerminal(currentWorkflowBatch);
-    const exhaustedAgentWorkflow = samePreviousWorkflow && previousWorkflow.mode !== 'self' &&
-      Number(previousWorkflow.agentRounds || 0) >= Number(s.settings.maxAgentRounds || 2) && currentWorkflowBatchSettled;
-    // A completed self-cycle or an exhausted agent workflow must not be
-    // resurrected by the conversation's historical directive registry.
-    // Keep an active workflow only while its current batch is still running.
-    const startsFreshWorkflow = endedSelfCycle || exhaustedAgentWorkflow;
+    const settledAgentWorkflow = samePreviousWorkflow && previousWorkflow.mode !== 'self' &&
+      currentWorkflowBatch.length > 0 && currentWorkflowBatchSettled;
+    const startsFreshWorkflow = endedSelfCycle || settledAgentWorkflow;
     if (startsFreshWorkflow) record = null;
-    const workflowId = embeddedWorkflowId || (startsFreshWorkflow ? uid() : record?.workflowId || (samePreviousWorkflow && previousWorkflow.active ? previousWorkflow.id : uid()));
+    const workflowId = startsFreshWorkflow ? uid() : (embeddedWorkflowId || record?.workflowId || (samePreviousWorkflow && previousWorkflow.active ? previousWorkflow.id : uid()));
 
     // Keep one directive per conversation/settings configuration. Reusing the
     // same workflow ID lets later turns refer to the instructions already in
@@ -1043,6 +1123,7 @@
         agentRounds: sameActiveWorkflow ? (previous.agentRounds || 0) : 0,
         gptIterations: sameActiveWorkflow ? (previous.gptIterations || 0) : 0,
         autoMessages: sameActiveWorkflow ? (previous.autoMessages || 0) : 0,
+        autoSends: sameActiveWorkflow ? (previous.autoSends || 0) : 0,
         pendingPrompt: sameActiveWorkflow ? (previous.pendingPrompt || '') : '',
         sourceConversationId: conversationId,
         directiveProviders,
@@ -1069,7 +1150,7 @@
     const currentProtocol = normalizedMessage(DIRECTIVE_PROTOCOL);
     const currentConfig = normalizedMessage(directiveConfigLine());
     if (current.includes(INTERNAL_MARKER)) {
-      const hasUsableWorkflowId = Boolean(embeddedWorkflowId);
+      const hasUsableWorkflowId = Boolean(embeddedWorkflowId) && embeddedWorkflowId === workflowId;
       // A valid explicit directive is the run's source of truth only while its
       // protocol and configuration still match this conversation and panel.
       if (normalizedCurrent.includes(currentProtocol) && normalizedCurrent.includes(currentConfig) && hasUsableWorkflowId) {
@@ -1415,6 +1496,22 @@
 
     const alreadyBound = current.workflow?.id === metadata.workflowId &&
       current.workflow?.sourceConversationId === conversationId;
+    const boundBatchJobs = alreadyBound && current.currentBatchId
+      ? (current.jobs || []).filter(job => job.batchId === current.currentBatchId && job.workflowId === metadata.workflowId)
+      : [];
+    const settledBoundWorkflow = alreadyBound && current.workflow?.mode !== 'self' && boundBatchJobs.length > 0 && isBatchTerminal(boundBatchJobs) && !workflowHasActiveJobs(current, metadata.workflowId);
+    if (settledBoundWorkflow) {
+      if (current.workflow?.active) {
+        updateState(next => {
+          if (next.workflow?.id === metadata.workflowId && next.workflow?.sourceConversationId === conversationId) {
+            next.workflow.active = false;
+            next.workflow.status = 'batch-complete';
+            next.workflow.pendingPrompt = '';
+          }
+        }, false);
+      }
+      return metadata;
+    }
     const preservePanelOptions = alreadyBound && panelOverrideForThisTurn;
     const providerScopeOverridden = alreadyBound && Boolean(current.workflow?.providerScopeOverridden);
     const declaredProviders = metadata.selfMode ? [] : (providerScopeOverridden ? null : metadata.enabledProviders);
@@ -1448,6 +1545,7 @@
           agentRounds: previous.id === metadata.workflowId ? (previous.agentRounds || 0) : 0,
           gptIterations: previous.id === metadata.workflowId ? (previous.gptIterations || 0) : 0,
           autoMessages: previous.id === metadata.workflowId ? (previous.autoMessages || 0) : 0,
+          autoSends: previous.id === metadata.workflowId ? (previous.autoSends || 0) : 0,
           sourceConversationId: conversationId,
           directiveProviders: metadata.selfMode ? [] : (providerScopeOverridden ? null : (Array.isArray(metadata.enabledProviders) ? metadata.enabledProviders : (sameWorkflow ? previous.directiveProviders ?? null : null))),
           providerScopeOverridden: metadata.selfMode ? false : (sameWorkflow ? Boolean(previous.providerScopeOverridden) : false),
@@ -1929,7 +2027,13 @@
       releaseCommandClaim(signature);
       return;
     }
-    if (requestedWorkflowId && s.workflow.id === requestedWorkflowId && !s.workflow.active && s.workflow.sourceConversationId === sourceConversationId) {
+    const settledWorkflowBatch = requestedWorkflowId && s.currentBatchId
+      ? (s.jobs || []).filter(job => job.batchId === s.currentBatchId && job.workflowId === requestedWorkflowId)
+      : [];
+    const settledWorkflowFollowup = Boolean(command.action === 'dispatch' && requestedWorkflowId &&
+      s.workflow.id === requestedWorkflowId && s.workflow.sourceConversationId === sourceConversationId &&
+      !s.workflow.active && s.workflow.status === 'batch-complete' && settledWorkflowBatch.length > 0 && isBatchTerminal(settledWorkflowBatch) && !workflowHasActiveJobs(s, requestedWorkflowId));
+    if (requestedWorkflowId && s.workflow.id === requestedWorkflowId && !s.workflow.active && s.workflow.sourceConversationId === sourceConversationId && !settledWorkflowFollowup) {
       updateState(next => {
         next.processedCommandIds = [...(next.processedCommandIds || []), signature].slice(-300);
         next.lastCommandId = signature;
@@ -1946,7 +2050,7 @@
       }, false);
       return;
     }
-    const sameWorkflow = Boolean(s.workflow.active && workflowId === s.workflow.id && s.workflow.sourceConversationId === sourceConversationId);
+    const sameWorkflow = Boolean((s.workflow.active || settledWorkflowFollowup) && workflowId === s.workflow.id && s.workflow.sourceConversationId === sourceConversationId);
     const nextAgentRound = sameWorkflow ? (s.workflow.agentRounds || 0) + 1 : 1;
     if (!s.settings.allowAgentFollowups && nextAgentRound > 1) {
       updateState(next => { next.lastHumanStatus = 'Повторные поручения агентам отключены в настройках. Результат оставлен для ручной проверки.'; });
@@ -2000,11 +2104,12 @@
       error: `${task.provider} отключён в настройках.`
     }));
     const newJobs = allowedTasks.map(task => jobFromTask({ ...task, workflowId }, { ...command, workflow_id: workflowId }, batchId, sourceConversationId));
+    lastSendButtonInspection = null;
     updateState(next => {
       next.processedCommandIds = [...(next.processedCommandIds || []), signature].slice(-300);
       next.lastCommandId = signature;
       next.currentBatchId = batchId;
-      next.workflow = { ...(next.workflow || {}), id: workflowId, active: true, mode: 'agents', agentRounds: nextAgentRound, pendingPrompt: '', sourceConversationId, status: 'agents-running' };
+      next.workflow = { ...(next.workflow || {}), id: workflowId, active: true, mode: 'agents', agentRounds: nextAgentRound, autoSends: next.workflow?.id === workflowId ? (next.workflow.autoSends || 0) : 0, pendingPrompt: '', sourceConversationId, status: 'agents-running' };
       next.diagnostics = {
         ...(next.diagnostics || {}),
         commandAt: now(),
@@ -2013,6 +2118,22 @@
         providerAttachedAt: 0,
         providerName: '',
         providerTaskId: '',
+        providerInspection: null,
+        providerInspectionTaskId: '',
+        providerSendVerification: null,
+        providerSendVerificationTaskId: '',
+        providerSendMethod: '',
+        providerSendAt: 0,
+        providerSendMethodTaskId: '',
+        providerPromptMatchMethod: '',
+        providerPromptMatchTaskId: '',
+        providerComposerInsertMode: '',
+        providerComposerInsertOk: null,
+        providerComposerInsertNote: '',
+        lastComposerInsertMode: '',
+        lastComposerInsertOk: null,
+        providerBusyNotice: '',
+        providerBusyDetectedAt: 0,
         lastScanMessage: `Подготовлено ${allowedTasks.length} поручений для ${enabledProviderNames.length} включённых исполнителей${fallbackTasks.length ? `; добавлен резервный исполнитель: ${fallbackTasks[0].provider}` : ''}. Раунд ${nextAgentRound}/${next.settings.maxAgentRounds}.`
       };
       next.jobs = retainDispatchJobs(next.jobs, newJobs, rejectedJobs);
@@ -2195,6 +2316,9 @@
     }
 
     const includeDirective = options.includeDirective ?? (getState().workflow?.mode === 'self');
+    const batchWorkflowId = options.batchId
+      ? getState().jobs.find(job => job.batchId === options.batchId)?.workflowId || ''
+      : '';
     const meta = {
       prefix: cleanPrompt.slice(0, Math.min(160, cleanPrompt.length)),
       expectedText: cleanPrompt,
@@ -2205,6 +2329,8 @@
       batchRevision: Number(options.batchRevision ?? getState().automation?.batchRevisions?.[options.batchId] ?? 0),
       addDirective: Boolean(includeDirective),
       automatic: Boolean(automatic),
+      workflowId: options.workflowId || batchWorkflowId || getState().workflow?.id || '',
+      autoSendClaimed: false,
       onFailure: callbacks.onFailure
     };
     preparedPromptMeta = meta;
@@ -2226,7 +2352,7 @@
       const send = findChatGPTSendButton();
       if (!send) {
         if (attempt < 40) { window.setTimeout(() => triggerPreparedSend(attempt + 1), 125); return; }
-        if (preparedPromptMeta === meta) preparedPromptMeta = null;
+        if (preparedPromptMeta === meta) meta.automatic = false;
         callbacks.onFailure?.('send-button-not-found');
         saveStatus(`${label} подготовлен, но кнопка отправки ChatGPT не активировалась за 5 секунд. Текст оставлен в поле.`, true);
         return;
@@ -2235,11 +2361,18 @@
       const currentCount = Number(getState().workflow?.autoMessages || 0);
       const limit = Math.max(1, Number(getState().settings.maxAutoGPTMessages) || 1);
       if (meta.kind === 'cycle' && meta.automatic && currentCount >= limit) {
-        if (preparedPromptMeta === meta) preparedPromptMeta = null;
+        if (preparedPromptMeta === meta) meta.automatic = false;
         callbacks.onFailure?.('message-limit');
         saveStatus(`Достигнут лимит автоматических итераций ChatGPT (${limit}). Текст оставлен в поле для ручной отправки.`, true);
         return;
       }
+      if (meta.automatic && !claimAutoSend(meta.workflowId, meta.kind, meta.batchId)) {
+        if (preparedPromptMeta === meta) meta.automatic = false;
+        callbacks.onFailure?.('auto-send-limit');
+        saveStatus(`Достигнут общий лимит дополнительных автоотправок. ${label} оставлен в поле для ручной отправки.`, true);
+        return;
+      }
+      meta.autoSendClaimed = Boolean(meta.automatic);
       meta.initiated = true;
       if (meta.kind === 'cycle' && meta.automatic) {
         updateState(next => { next.workflow.autoMessages = (next.workflow.autoMessages || 0) + 1; });
@@ -2253,6 +2386,10 @@
         confirmPreparedSend(meta, meta.expectedLead || cleanPrompt, beforeCount, currentCount, limit);
       } catch (error) {
         meta.initiated = false;
+        if (meta.autoSendClaimed) {
+          releaseAutoSend(meta.workflowId);
+          meta.autoSendClaimed = false;
+        }
         if (meta.kind === 'cycle' && meta.automatic) {
           updateState(next => { next.workflow.autoMessages = Math.max(0, (next.workflow.autoMessages || 1) - 1); });
         }
@@ -2313,7 +2450,7 @@
         saveStatus(`Достигнут общий лимит автоматических сообщений (${messageLimit}). Следующая итерация ждёт ручной отправки.`, true);
         return;
       }
-      submitPreparedChatGPTPrompt(command.prompt, `Итерация ${nextIteration}`, true, {}, { kind: 'cycle', includeDirective: true });
+      submitPreparedChatGPTPrompt(command.prompt, `Итерация ${nextIteration}`, true, {}, { kind: 'cycle', includeDirective: true, workflowId: s.workflow.id });
     }
   }
 
@@ -2329,7 +2466,7 @@
       'На каждом этапе проверь результат по исходным требованиям, исправь конкретные недостатки и кратко объясни проверку. Не называй результат идеальным без проверяемых критериев.',
       'Если действительно нужна ещё одна итерация, закончи ответ отдельным блоком ```agentdesk``` с action="cycle", status="continue", текущим workflow_id и полноценным prompt для следующего шага. Если результат готов или дальнейшая итерация не даст пользы, используй status="complete". Не создавай блок dispatch.'
     ].join('\n\n');
-    const prepared = submitPreparedChatGPTPrompt(prompt, 'Цикл самодоработки', Boolean(s.settings.autoContinueGPT), {}, { kind: 'cycle', includeDirective: true });
+    const prepared = submitPreparedChatGPTPrompt(prompt, 'Цикл самодоработки', Boolean(s.settings.autoContinueGPT), {}, { kind: 'cycle', includeDirective: true, workflowId: s.workflow.id });
     if (!prepared) {
       updateState(next => {
         if (next.workflow?.id === workflowId) {
@@ -2345,7 +2482,7 @@
     const s = getState();
     const prompt = text(s.workflow?.pendingPrompt);
     if (!prompt) { saveStatus('Нет ожидающего шага цикла.', true); return; }
-    const prepared = submitPreparedChatGPTPrompt(prompt, 'Следующая итерация', false, {}, { kind: 'cycle', includeDirective: true });
+    const prepared = submitPreparedChatGPTPrompt(prompt, 'Следующая итерация', false, {}, { kind: 'cycle', includeDirective: true, workflowId: s.workflow.id });
     if (prepared) updateState(next => { next.workflow.status = 'waiting-user-send'; });
   }
 
@@ -2421,11 +2558,17 @@
     const batch = s.jobs.filter(job => job.batchId === batchId);
     const token = `agentdesk_batch_id=${normalizedMessage(batchId)}`;
     const revisionToken = `agentdesk_batch_revision=${revision}`;
+    const normalizeMarker = value => normalizedMessage(value).replace(/\s*=\s*/g, '=').replace(/\s*;\s*/g, ';');
     const userMessages = getUserMessageNodes();
     if (userMessages.some(node => {
-      const content = normalizedMessage(node.innerText || node.textContent);
+      const content = normalizeMarker(node.innerText || node.textContent);
       return content.includes(token) && (revision === 0 || content.includes(revisionToken));
     })) return true;
+    const turnMarkerFound = inferTurnRoots().some(node => {
+      const content = normalizeMarker(node.innerText || node.textContent);
+      return content.includes(token) && (revision === 0 || content.includes(revisionToken));
+    });
+    if (turnMarkerFound) return true;
     // Once a late/manual answer has reopened the batch, older synthesis text
     // must not suppress the corrected report for the new revision.
     if (revision > 0) return false;
@@ -2604,6 +2747,8 @@
     if (pageKind !== 'chat' || !batchId) return;
     const prepareReturn = () => {
       const s = getState();
+      if (batchReturnTimers.has(batchId)) return;
+      if (Number(s.automation?.batchReturnAttempts?.[batchId] || 0) >= 3) return;
       const batch = s.jobs.filter(job => job.batchId === batchId);
       if (!isBatchTerminal(batch)) return;
       const batchWorkflowId = batch.find(job => job.workflowId)?.workflowId || '';
@@ -2653,6 +2798,22 @@
             });
             return;
           }
+          if (reason === 'auto-send-limit') {
+            updateState(next => {
+              next.automation.failedReturnBatchIds = [...new Set([...(next.automation.failedReturnBatchIds || []), batchId])].slice(-50);
+              next.automation.returningBatchIds = (next.automation.returningBatchIds || []).filter(id => id !== batchId);
+              next.lastHumanStatus = 'Общий лимит автоотправок исчерпан. Отчёт сохранён для ручной передачи.';
+            }, false);
+            return;
+          }
+          if (reason === 'send-not-confirmed' || reason === 'send-click-failed') {
+            updateState(next => {
+              next.automation.failedReturnBatchIds = [...new Set([...(next.automation.failedReturnBatchIds || []), batchId])].slice(-50);
+              next.automation.returningBatchIds = (next.automation.returningBatchIds || []).filter(id => id !== batchId);
+              next.lastHumanStatus = `Отчёт не удалось подтвердить (${reason}). Ответы сохранены; автоповтор отключён; требуется ручная передача.`;
+            }, false);
+            return;
+          }
           const attempt = Number(getState().automation.batchReturnAttempts?.[batchId] || 0) + 1;
           updateState(next => {
             next.automation.batchReturnAttempts = { ...(next.automation.batchReturnAttempts || {}), [batchId]: attempt };
@@ -2682,7 +2843,8 @@
     const s = getState();
     const recentCutoff = now() - 30 * 60 * 1000;
     const recentBatchIds = new Set((s.jobs || [])
-      .filter(job => job?.batchId && Number(job.updatedAt || job.createdAt || 0) >= recentCutoff)
+      .filter(job => job?.batchId && Number(job.updatedAt || job.createdAt || 0) >= recentCutoff &&
+        (job.batchId === s.currentBatchId || !isJobTerminal(job) || Number(s.automation?.batchRevisions?.[job.batchId] || 0) > 0))
       .map(job => job.batchId));
     if (s.currentBatchId) recentBatchIds.add(s.currentBatchId);
     // A late manual recovery can complete an earlier batch after the user has
@@ -2761,7 +2923,7 @@
           commandFoundInLastScan: false,
           userDetectionMethod: lastUserDetectionMethod,
           userMessageCount: 0,
-          lastScanMessage: 'Не удалось безопасно связать последний запрос с сообщением в истории. Автоматическое угадывание исходного сообщения отключено; команда не запускается. Проверь метод поиска и текст запроса.'
+          lastScanMessage: 'Не удалось безопасно определить исходное сообщение пользователя. Команда не запущена, чтобы не передать субагенту чужой или старый текст.'
         };
         next.lastHumanStatus = 'Не удалось безопасно определить исходное сообщение пользователя. Команда не запущена, чтобы не передать субагенту чужой или старый текст.';
       }, false);
@@ -2826,6 +2988,11 @@
           : (nodes.length ? 'Сообщения ассистента найдены, но подходящая команда agentdesk не обнаружена.' : (fallbackBlocks.length ? 'Найдены блоки кода, но среди них нет корректной команды AgentDesk.' : 'Последний запрос пользователя найден, но ответ с командой пока не обнаружен.'))
       };
     }, false);
+
+    const scanState = getState();
+    if (scanState.lastHumanStatus === 'Не удалось безопасно определить исходное сообщение пользователя. Команда не запущена, чтобы не передать субагенту чужой или старый текст.') {
+      updateState(next => { next.lastHumanStatus = scanState.diagnostics?.lastScanMessage || 'Последний запрос пользователя найден.'; }, false);
+    }
 
     if (found) {
       const protocolNode = found.node?.matches?.('pre') ? found.node : found.node?.closest?.('pre');
@@ -3683,6 +3850,7 @@
         sendRequestedAt: 0, sentAt: 0, completedAt: 0, createdAt: retryAt, updatedAt: retryAt,
         manualCapturePending: false,
         manualCaptureReason: '',
+        autoSendLimitReached: false,
       });
       next.lastHumanStatus = `Поручение «${job.title}» возвращено в очередь. Таймер новой попытки сброшен; старый ответ сохранён в истории.`;
     });
@@ -3977,6 +4145,9 @@
     const autoIterate = make('input', { type: 'checkbox', checked: Boolean(s.settings.autoIterateAgents) });
     autoIterate.addEventListener('change', () => updateState(next => { next.settings.autoIterateAgents = autoIterate.checked; }));
     automation.append(make('label', { className: 'ad-check' }, [autoIterate, 'Автоматически уточнять ответ субагента с учётом технических замечаний (с лимитом итераций)']));
+    const qualityReview = make('input', { type: 'checkbox', checked: s.settings.autoQualityReview !== false });
+    qualityReview.addEventListener('change', () => updateState(next => { next.settings.autoQualityReview = qualityReview.checked; }));
+    automation.append(make('label', { className: 'ad-check' }, [qualityReview, 'Исправлять ответы с техническими замечаниями через ограниченный quality gate']));
     const followups = make('input', { type: 'checkbox', checked: s.settings.allowAgentFollowups !== false });
     followups.addEventListener('change', () => updateState(next => { next.settings.allowAgentFollowups = followups.checked; }));
     automation.append(make('label', { className: 'ad-check' }, [followups, 'Разрешать новые раунды уточнений (они также автоматически рассылаются включённым исполнителям)']));
@@ -3994,12 +4165,14 @@
     };
     const advanced = make('details', { className: 'ad-advanced', 'data-ad-persist': 'advanced-limits' });
     advanced.append(make('summary', { text: 'Дополнительные лимиты и параметры' }));
+    advanced.append(numberField('Общий лимит дополнительных автоотправок (0 — только ручные)', 'maxAutoSends', 0, 20));
     advanced.append(numberField('Максимум итераций ChatGPT', 'maxGPTIterations', 1, 5));
     advanced.append(numberField('Максимум раундов агентов', 'maxAgentRounds', 1, 4));
     advanced.append(numberField('Максимум итераций уточнения на субагента', 'maxAgentIterations', 1, 5));
     advanced.append(numberField('Максимум автоматических итераций ChatGPT в цикле самодоработки', 'maxAutoGPTMessages', 1, 10));
     advanced.append(numberField('Максимум токенов ответа Ollama', 'maxOutput', 128, 8192));
     automation.append(advanced);
+    automation.append(make('div', { className: 'ad-hint', text: 'Общий лимит учитывает дополнительные auto-уточнения субагентов и автоматические сообщения ChatGPT. Первый dispatch и ручные отправки не расходуют его; 0 отключает все дополнительные автоотправки.' }));
     automation.append(make('div', { className: 'ad-hint', text: 'Режим «Авто» управляет решением ChatGPT — поручать ли работу исполнителям. Эта галочка управляет только возвратом результатов. Ответ передаётся на проверку лишь после того, как он сохранён в задании; при нуле ответов отправляется только статус. Если сайт изменит интерфейс или потребует подтверждение, AgentDesk остановит конкретное задание вместо бесконечного повтора.' }));
     wrap.append(automation);
 
@@ -4184,7 +4357,7 @@
     if (!queued.some(job => job.queueBlockedBy !== blockedBy || job.queueBlockedReason !== reason)) return;
     updateState(next => {
       next.jobs.forEach(job => {
-        if (job.provider !== provider || job.status !== 'queued') return;
+        if (!providerJobs.some(item => item.id === job.id) || job.status !== 'queued') return;
         if (job.queueBlockedBy === blockedBy && job.queueBlockedReason === reason) return;
         job.queueBlockedBy = blockedBy;
         job.queueBlockedReason = reason;
@@ -4202,8 +4375,11 @@
       providerQueueTimers.delete(name);
       const s = getState();
       if (s.settings.autoOpenTabs === false && !force) return;
-      const providerJobs = (s.jobs || []).filter(job => job.provider === name);
-      const slotOwner = providerJobs.find(providerJobOccupiesSlot) || null;
+      if (s.workflow?.status === 'auto-send-limit' && !force) return;
+      const allProviderJobs = (s.jobs || []).filter(job => job.provider === name);
+      const currentWorkflowId = s.workflow?.id;
+      const providerJobs = allProviderJobs.filter(job => !currentWorkflowId || !job.workflowId || job.workflowId === currentWorkflowId);
+      const slotOwner = allProviderJobs.find(providerJobOccupiesSlot) || null;
       syncQueuedProviderBlockers(name, providerJobs, slotOwner);
       if (slotOwner) return;
       const next = providerJobs
@@ -4392,7 +4568,10 @@
     if (value.length > responseContextLimit(job)) {
       issues.push({ code: 'context-truncated', severity: 'warning', message: `Ответ длиннее лимита контекста координатора (${responseContextLimit(job)} символов); возможна потеря финала.` });
     }
-    if (/^(?:We need|Let's design|I need to respond|The user's query)/i.test(value)) {
+    if (job?.autoSendLimitReached) {
+      issues.push({ code: 'auto-send-limit', severity: 'warning', message: 'Автоматическое уточнение не отправлено из-за общего лимита; ответ требует ручной проверки.' });
+    }
+    if (/^(?:We need|Let's design|I need to respond|The user's query|Нужно ответить|Давай спроектируем|План ответа|Рассуждение|Шаг 1:)/i.test(value)) {
       issues.push({ code: 'process-text', severity: 'warning', message: 'Текст похож на описание процесса мышления, а не на готовый результат.' });
     }
     if (/\bAGENTDESK_DONE\b/i.test(value) && value.replace(/\bAGENTDESK_DONE\b/ig, '').trim().length < 2) {
@@ -4459,7 +4638,10 @@
       batchId = job.batchId;
       provider = job.provider;
       if (!transitionJob(job, status, { reason: `status:${status}` })) return;
-      if (status === 'completed') job.validation = validateProviderResponse(job, response);
+      if (status === 'completed') {
+        job.validation = validateProviderResponse(job, response);
+        job.reviewRequired = job.validation.status === 'needs_review';
+      }
       if (status === 'sent') job.stage = 'send_confirmed';
       else if (status === 'generating') job.stage = 'generating';
       else if (status === 'completed') job.stage = 'response_saved';
@@ -4527,21 +4709,29 @@
     return `ТЕХНИЧЕСКАЯ ПРОВЕРКА: корректно ${counts.passed || 0}; требует проверки ${counts.needs_review || 0}; ошибок ${counts.failed || 0}.${issues.length ? ` Замечания: ${issues.join(' | ')}` : ''}`;
   }
 
-  function buildBatchStatusPrompt(batchId, reviewWasEnabledButNoAnswers = false) {
+  function isResponseReadyForSynthesis(job) {
+    return (job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) &&
+      Boolean(text(job.response)) && !['needs_review', 'failed'].includes(job.validation?.status);
+  }
+
+  function buildBatchStatusPrompt(batchId, reviewWasEnabledButNoAnswers = false, qualityGate = false) {
     const s = getState();
     const jobs = s.jobs.filter(job => job.batchId === batchId);
     const isComplete = job => (job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) && text(job.response);
     const completed = jobs.filter(isComplete);
     const notAnswered = jobs.filter(job => !isComplete(job));
     const failed = notAnswered.filter(job => ['error', 'cancelled'].includes(job.status) || (job.status === 'archived' && ['error', 'cancelled'].includes(job.archivedFromStatus)));
-    const handlingInstruction = reviewWasEnabledButNoAnswers
-      ? 'Ответов для содержательной проверки не получено. Сообщи только статус и причину отсутствия ответов; не изображай анализ несуществующих ответов.'
-      : 'Не выполняй содержательную проверку самих ответов: она отключена настройкой пользователя. Сообщи только статус и количество.';
+    const handlingInstruction = qualityGate
+      ? 'Есть сохранённые ответы, но они не прошли техническую проверку. Не выдавай их как готовый результат и не анализируй процессный текст. Сообщи только статус и попроси ручную проверку; не запускай субагентов повторно.'
+      : reviewWasEnabledButNoAnswers
+        ? 'Ответов для содержательной проверки не получено. Сообщи только статус и причину отсутствия ответов; не изображай анализ несуществующих ответов.'
+        : 'Не выполняй содержательную проверку самих ответов: она отключена настройкой пользователя. Сообщи только статус и количество.';
     return [
       'AgentDesk: завершён сбор ответов параллельных исполнителей.',
       `ИСХОДНАЯ ЗАДАЧА: ${jobs[0]?.summary || 'см. предыдущий запрос пользователя'}`,
       `ИТОГ: получено ${completed.length} из ${jobs.length} ответов; не получено ${notAnswered.length}; ошибок/отмен: ${failed.length}.`,
       batchValidationSummary(jobs),
+      qualityGate ? `ТРЕБУЮТ РУЧНОЙ ПРОВЕРКИ: ${completed.filter(job => !isResponseReadyForSynthesis(job)).map(job => `${PROVIDERS[job.provider]?.label || job.provider} — ${job.title}`).join('; ') || 'все сохранённые ответы'}.` : '',
       completed.length ? `ОТВЕТИЛИ: ${completed.map(job => `${PROVIDERS[job.provider]?.label || job.provider} — ${job.title}`).join('; ')}.` : 'ПОЛУЧЕННЫХ ОТВЕТОВ НЕТ.',
       notAnswered.length ? `НЕ ОТВЕТИЛИ: ${notAnswered.map(job => `${PROVIDERS[job.provider]?.label || job.provider} — ${job.title} (${job.error || statusLabel(job)})`).join('; ')}.` : 'ВСЕ ИСПОЛНИТЕЛИ ОТВЕТИЛИ.',
       `Сообщи пользователю краткий статус: сколько исполнителей ответили, сколько нет и какие именно. ${handlingInstruction} Не запускай субагентов повторно и не создавай новый блок dispatch.`,
@@ -4554,12 +4744,14 @@
     const targetBatchId = batchId || s.currentBatchId;
     const batchJobs = s.jobs.filter(job => !targetBatchId || job.batchId === targetBatchId);
     const completed = batchJobs.filter(job => (job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) && text(job.response));
+    const ready = completed.filter(isResponseReadyForSynthesis);
     if (!batchJobs.length) return '';
     // With zero captured answers there is nothing to synthesize. Even when
     // auto-review is enabled, send a status-only report rather than asking
     // ChatGPT to review an empty result set as if agents had completed work.
     if (!completed.length) return buildBatchStatusPrompt(targetBatchId, true);
-    const summary = completed.find(job => job.summary)?.summary || batchJobs.find(job => job.summary)?.summary || '';
+    if (!ready.length) return buildBatchStatusPrompt(targetBatchId, true, true);
+    const summary = ready.find(job => job.summary)?.summary || batchJobs.find(job => job.summary)?.summary || '';
     const compactResponse = (value, job) => {
       const raw = text(value);
       const limit = responseContextLimit(job);
@@ -4577,10 +4769,11 @@
       s.project.includeContext && s.project.context ? `КОНТЕКСТ:\n${s.project.context}` : '',
       `СТАТУС ПАРТИИ: получено ${completed.length} из ${batchJobs.length}; не получено ${batchJobs.length - completed.length}.`,
       batchValidationSummary(batchJobs),
-      ...completed.map(job => `\n--- ${PROVIDERS[job.provider]?.label || job.provider} / ${job.title} ---\n${compactResponse(job.response, job)}`),
+      `ПОДГОТОВЛЕНО ДЛЯ СИНТЕЗА: ${ready.length} из ${completed.length} сохранённых ответов. Ответы со статусом needs_review не включаются в итог.`,
+      ...ready.map(job => `\n--- ${PROVIDERS[job.provider]?.label || job.provider} / ${job.title} ---\n${compactResponse(job.response, job)}`),
       batchJobs.some(job => !((job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) && text(job.response))) ? `НЕ ПОЛУЧЕНЫ: ${batchJobs.filter(job => !((job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) && text(job.response))).map(job => `${PROVIDERS[job.provider]?.label || job.provider}: ${job.title} (${statusLabel(job)}${job.error ? `: ${job.error}` : ''})`).join('; ')}.` : '',
       'Не утверждай, что все исполнители ответили, если это не подтверждено статусами и сохранёнными текстами. Не пытайся восполнять отсутствующие ответы догадками.',
-      'Если техническая проверка отмечает обрезанный, частичный или процессный ответ, явно укажи это и не называй результат идеальным или полностью проверенным.',
+      'Если техническая проверка отмечает обрезанный, частичный или процессный ответ, не используй его как готовый результат; явно укажи необходимость ручной проверки и не называй итог идеальным.',
       'Сначала дай краткий статус по всем исполнителям, затем собственную проверку и единый окончательный ответ. Не выводи служебный JSON.',
       `${batchConfirmationMarker(targetBatchId)} (служебная метка, не упоминать в ответе).`
     ].filter(Boolean).join('\n\n');
@@ -4752,13 +4945,20 @@
   // Provider pages record helper readiness separately from the later send confirmation.
   function markProviderReady(taskId) {
     recordDiagnosticEvent('provider_tab_ready', { jobId: taskId, provider: providerName, status: 'tab_ready', message: 'Вкладка исполнителя подключилась.' });
+    lastSendButtonInspection = null;
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target && ['queued', 'opening', 'tab_ready'].includes(target.status)) {
         transitionJob(target, 'tab_ready', { force: true, reason: 'provider-ready' });
         target.providerReadyAt = now(); target.updatedAt = now();
       }
-      next.diagnostics = { ...(next.diagnostics || {}), providerAttachedAt: now(), providerName, providerTaskId: taskId };
+      next.diagnostics = {
+        ...(next.diagnostics || {}), providerAttachedAt: now(), providerName, providerTaskId: taskId,
+        providerInspection: null, providerInspectionTaskId: '', providerSendVerification: null, providerSendVerificationTaskId: '',
+        providerSendMethod: '', providerSendAt: 0, providerSendMethodTaskId: '', providerPromptMatchMethod: '', providerPromptMatchTaskId: '',
+        providerComposerInsertMode: '', providerComposerInsertOk: null, providerComposerInsertNote: '',
+        lastComposerInsertMode: '', lastComposerInsertOk: null, providerBusyNotice: '', providerBusyDetectedAt: 0
+      };
       next.lastHumanStatus = `AgentDesk подключился к ${PROVIDERS[providerName]?.label || providerName}; запускаю автоматическую отправку.`;
     });
   }
@@ -5640,11 +5840,12 @@
 
   function persistProviderInspection(stage) {
     const inspection = inspectProviderComposer(stage);
+    const taskId = text(providerCaptureState?.taskId || providerTaskId);
     updateState(next => {
-      next.diagnostics = { ...(next.diagnostics || {}), providerInspection: inspection };
+      next.diagnostics = { ...(next.diagnostics || {}), providerInspection: inspection, providerInspectionTaskId: taskId };
     }, false);
     recordDiagnosticEvent('provider_dom_inspected', {
-      jobId: providerTaskId,
+      jobId: taskId,
       provider: providerName,
       status: stage,
       message: `Поле ${inspection.composerFound ? 'найдено' : 'не найдено'}; видимых кнопок в области поля: ${inspection.buttonCount}.`
@@ -5871,11 +6072,17 @@
           manualCaptureReason: 'send-action-not-found'
         });
         updateState(next => {
-          next.diagnostics = { ...(next.diagnostics || {}), providerSendMethod: 'not-found', providerSendAt: now(), providerManualCapturePending: true };
+          next.diagnostics = { ...(next.diagnostics || {}), providerSendMethod: 'not-found', providerSendAt: now(), providerSendMethodTaskId: taskId, providerManualCapturePending: true };
         }, false);
         renderProviderWidget(taskId);
         return;
       }
+      if (followup && automatic && !claimAutoSend(latest.workflowId || job.workflowId, 'agent-followup', taskId)) {
+        setJobStatus(taskId, 'completed', latest.response || job.response || '');
+        saveStatus('Уточнение не отправлено: общий лимит автоотправок исчерпан. Предыдущий ответ сохранён для ручной проверки.', true);
+        return;
+      }
+      const autoSendClaimed = followup && automatic;
       providerCaptureState.sendIssued = true;
       providerCaptureState.sendBaselineUserCount = baselineUsers.length;
       recordDiagnosticEvent('send_action_found', { jobId: taskId, provider: providerName, status: sendAction.type, message: `Обнаружено действие отправки: ${sendAction.type}.` });
@@ -5901,10 +6108,11 @@
         } else {
           throw new Error(`Неизвестный способ отправки: ${sendAction.type}`);
         }
-        updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), providerSendMethod: sendAction.type, providerSendAt: now() }; }, false);
+        updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), providerSendMethod: sendAction.type, providerSendAt: now(), providerSendMethodTaskId: taskId }; }, false);
       }
       catch (error) {
         providerCaptureState.sendIssued = false;
+        if (autoSendClaimed) releaseAutoSend(latest.workflowId || job.workflowId);
         setJobError(taskId, `Не удалось выполнить отправку сайта: ${error.message}`);
         return;
       }
@@ -5949,7 +6157,7 @@
             providerCaptureState.promptMatchMethod = matched.method || 'semantic-user-selector';
             providerCaptureState.startedAt = now();
             providerCaptureState.sendBaselineUserCount = baselineUsers.length;
-            updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), providerPromptMatchMethod: providerCaptureState.promptMatchMethod }; }, false);
+            updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), providerPromptMatchMethod: providerCaptureState.promptMatchMethod, providerPromptMatchTaskId: taskId }; }, false);
             startProviderResponseCapture(taskId);
           }
           saveStatus(`${PROVIDERS[providerName]?.label || providerName}: отправка подтверждена. Ожидаю и автоматически забираю ответ.`);
@@ -5963,7 +6171,9 @@
           const finalEditor = findProviderComposer();
           next.diagnostics = {
             ...(next.diagnostics || {}),
+            providerSendVerificationTaskId: taskId,
             providerSendVerification: {
+              taskId,
               composerClearedAfterSend: !finalEditorValue,
               composerLengthAfterSend: finalEditorValue.length,
               composerKind: capture?.composerKind || providerComposerKind(finalEditor),
@@ -6163,6 +6373,8 @@
       issues.length ? `ТЕХНИЧЕСКИЕ ЗАМЕЧАНИЯ К ПРЕДЫДУЩЕМУ ОТВЕТУ:\n${issues.join('\n')}` : '',
       'Если исправления не нужны, ответь ровно: AGENTDESK_DONE',
       'Если исправления нужны, верни улучшенный полный ответ без комментариев о процессе.',
+      'КРИТЕРИИ ПРИЁМА: результат должен быть законченным, соответствовать исходному поручению и не содержать описания своего мышления, черновиков или обещаний продолжить. Устрани конкретные замечания, а не просто перескажи их.',
+      'Верни только итоговый результат. Используй AGENTDESK_DONE только когда результат готов; если готового результата нет, верни лучший полный вариант без служебных комментариев.',
       `ИСХОДНОЕ ПОРУЧЕНИЕ:\n${text(job.prompt).slice(0, 12000)}`,
       `ПРЕДЫДУЩИЙ ОТВЕТ:\n${text(response).slice(0, 12000)}`
     ].filter(Boolean).join('\n\n');
@@ -6194,8 +6406,15 @@
   }
 
   function resolveProviderResponse(taskId, response) {
-    const job = getState().jobs.find(item => item.id === taskId);
+    let job = getState().jobs.find(item => item.id === taskId);
     if (!job) return;
+    if (job.autoSendLimitReached && autoSendAvailable(job.workflowId)) {
+      job = { ...job, autoSendLimitReached: false };
+      updateState(next => {
+        const target = next.jobs.find(item => item.id === taskId);
+        if (target) target.autoSendLimitReached = false;
+      }, false);
+    }
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) target.stage = 'response_received';
@@ -6206,7 +6425,10 @@
     const validation = validateProviderResponse(job, response);
     const done = /\bAGENTDESK_DONE\b/i.test(response);
     const unchanged = Boolean(job.response && normalizedMessage(job.response) === normalizedMessage(response));
-    const canContinue = settings.autoIterateAgents === true && currentIteration < maxIterations && !done && !unchanged;
+    const qualityReviewRequested = validation.status === 'needs_review' && settings.autoQualityReview !== false;
+    const followupRequested = (settings.autoIterateAgents === true || qualityReviewRequested) && currentIteration < maxIterations && !done && !unchanged;
+    const budgetBlocked = followupRequested && !autoSendAvailable(job.workflowId);
+    const canContinue = followupRequested && !budgetBlocked;
     if (canContinue) {
       const nextIteration = currentIteration + 1;
       const followupPrompt = buildProviderFollowupPrompt(job, response, nextIteration, maxIterations, validation);
@@ -6233,13 +6455,20 @@
       return;
     }
 
+    if (budgetBlocked) {
+      updateState(next => {
+        const target = next.jobs.find(item => item.id === taskId);
+        if (target) target.autoSendLimitReached = true;
+      }, false);
+    }
+    const validationJob = budgetBlocked ? { ...job, autoSendLimitReached: true } : job;
     let finalResponse = response;
     if (done) {
       const withoutMarker = response.replace(/\bAGENTDESK_DONE\b/ig, '').trim();
       finalResponse = withoutMarker || job.response || response;
     }
     if (unchanged && job.response) finalResponse = job.response;
-    const finalValidation = validateProviderResponse(job, finalResponse);
+    const finalValidation = validateProviderResponse(validationJob, finalResponse);
     if (finalValidation.status === 'failed') {
       setJobError(taskId, finalValidation.issues[0]?.message || 'Ответ не прошёл техническую проверку.', {
         manualCapturePending: true,
@@ -6258,10 +6487,12 @@
     if (!setJobStatus(taskId, 'completed', savedResponse)) return;
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
-      if (target) { target.iteration = currentIteration; target.autoIterateCompleted = settings.autoIterateAgents === true; target.pendingFollowup = ''; target.updatedAt = now(); }
+      if (target) { target.iteration = currentIteration; target.autoIterateCompleted = settings.autoIterateAgents === true; target.autoSendLimitReached = budgetBlocked || Boolean(target.autoSendLimitReached); target.pendingFollowup = ''; target.updatedAt = now(); }
     }, false);
     saveAgentProfileConversationForJob(taskId);
-    saveStatus(`${PROVIDERS[job.provider]?.label || job.provider}: ответ автоматически получен и сохранён.`);
+    saveStatus(budgetBlocked
+      ? `${PROVIDERS[job.provider]?.label || job.provider}: ответ сохранён, но общий лимит автоотправок исчерпан; требуется ручная проверка.`
+      : `${PROVIDERS[job.provider]?.label || job.provider}: ответ автоматически получен и сохранён.`);
     renderProviderWidget(taskId);
   }
 
