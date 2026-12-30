@@ -2835,7 +2835,13 @@
     // Accept only a nearly complete visible prefix (e.g. a provider truncates
     // the final characters). A short common prefix is never enough to bind a job.
     const minimumLength = Math.max(100, Math.floor(expected.length * 0.98));
-    return actual.length >= minimumLength && expected.startsWith(actual);
+    if (actual.length >= minimumLength && expected.startsWith(actual)) return true;
+    if (expected.length > 240 && actual.length >= 120) {
+      const head = expected.slice(0, 100);
+      const tail = expected.slice(-100);
+      return actual.includes(head) && actual.includes(tail);
+    }
+    return false;
   }
 
   function confirmPreparedSend(meta, expectedLead, beforeCount, currentCount, limit) {
@@ -4763,7 +4769,8 @@
       if (node.closest?.('input, textarea, button, [contenteditable="true"], [role="textbox"]')) return false;
       const classText = String(node.className?.baseVal || node.className || '').toLowerCase();
       const roleText = [node.getAttribute?.('data-message-author-role'), node.getAttribute?.('data-author'), node.getAttribute?.('data-role')].filter(Boolean).join(' ').toLowerCase();
-      if (/assistant|model-response|response-content|ds-markdown|markdown|composer|prompt-input/.test(`${classText} ${roleText}`)) return false;
+      if (/assistant|model-response|response-content|composer|prompt-input/.test(`${classText} ${roleText}`)) return false;
+      if (node.closest?.('[data-message-author-role="assistant"], [data-author="assistant"], [data-role="assistant"], [class*="assistant-message" i], [class*="model-response" i]')) return false;
       const rect = node.getBoundingClientRect?.();
       if (rect && (rect.width <= 0 || rect.height <= 0)) return false;
       const value = normalizedMessage(providerNodeText(node));
@@ -5532,6 +5539,8 @@
       /A message is being generated,\s*please try again later\.?/i,
       /A message is already being generated[,.:;\s]+please try again later\.?/i,
       /another message is being generated[,.:;\s]+try again later\.?/i,
+      /сообщени[ея]\s+(?:уже\s+)?генерирую[тся]+/i,
+      /подождите\s+несколько\s+секунд/i,
       /正在生成消息[，,。\s]*请稍后再试/,
       /消息正在生成[，,。\s]*请稍后再试/
     ];
@@ -5560,6 +5569,11 @@
       if (rect && (rect.width <= 0 || rect.height <= 0)) continue;
       const found = match(providerNodeText(node));
       if (found) return found;
+    }
+    const bodyText = text(document.body?.innerText || document.body?.textContent || '').replace(/\s+/g, ' ').slice(0, 20000);
+    for (const pattern of patterns) {
+      const found = bodyText.match(pattern);
+      if (found) return found[0];
     }
     return '';
   }
@@ -5795,7 +5809,7 @@
     const visibleUserNodes = getProviderUserMessageNodes();
     const latestUserNode = visibleUserNodes[visibleUserNodes.length - 1];
     const expectedPrompt = capture.promptText || job.pendingFollowup || job.prompt;
-    if (!capture.promptUserNode) {
+    if (!capture.allowUnanchored && !capture.promptUserNode) {
       const recoveredAnchor = findProviderUserMessageForJob(job, { minimumIndex: 0, searchAll: true });
       if (recoveredAnchor) {
         capture.promptUserNode = recoveredAnchor.node;
@@ -5803,7 +5817,7 @@
         updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), providerPromptMatchMethod: capture.promptMatchMethod }; }, false);
       }
     }
-    if (latestUserNode && !providerPromptMatchesText(providerNodeText(latestUserNode), expectedPrompt)) {
+    if (!capture.allowUnanchored && latestUserNode && !providerPromptMatchesText(providerNodeText(latestUserNode), expectedPrompt)) {
       const newerUserTurn = Boolean(capture.promptUserNode && providerNodeIsAfter(latestUserNode, capture.promptUserNode));
       const exactAnchorMissing = !capture.promptUserNode;
       if (newerUserTurn || exactAnchorMissing) {
@@ -5884,6 +5898,46 @@
     }
   }
 
+  function confirmProviderSendManually(taskId) {
+    const job = getState().jobs.find(item => item.id === taskId);
+    if (!job?.manualCapturePending) return false;
+    if (!confirm('Подтвердить, что сообщение действительно отправлено в чате исполнителя? AgentDesk начнёт искать ответ после этого момента.')) return false;
+    stopProviderResponseCapture();
+    if (typeof stopProviderCaptureRecovery === 'function') stopProviderCaptureRecovery(taskId);
+    const expectedPrompt = job.pendingFollowup || job.prompt;
+    providerCaptureState = {
+      taskId,
+      baseline: new Map(getProviderAssistantNodes().map(node => [node, providerNodeText(node)])),
+      startedAt: now(), firstTextAt: 0, lastText: '', stableTicks: 0,
+      sendBaselineUserCount: getProviderUserMessageNodes().length,
+      sendIssued: true, allowExistingResponse: true, allowUnanchored: true,
+      seenGeneratingSignal: false, seenSendControlBusy: false,
+      promptText: expectedPrompt, promptUserNode: null
+    };
+    updateState(next => {
+      const target = next.jobs.find(item => item.id === taskId);
+      if (target) {
+        target.status = 'sent';
+        target.providerSendConfirmed = true;
+        target.providerSendConfirmedAt = now();
+        target.providerPromptMatchMethod = 'manual-confirmation';
+        target.manualCapturePending = false;
+        target.manualCaptureReason = '';
+        target.error = '';
+        target.sentAt = target.sentAt || now();
+        target.updatedAt = now();
+      }
+      next.lastHumanStatus = 'Ручное подтверждение отправки принято. AgentDesk ищет новый ответ исполнителя.';
+    });
+    persistJobSnapshot(taskId);
+    recordDiagnosticEvent('manual_send_confirmed', { jobId: taskId, provider: job.provider, status: 'sent', message: 'Пользователь подтвердил отправку вручную.' });
+    saveAgentProfileConversationForJob(taskId);
+    startProviderResponseCapture(taskId);
+    renderProviderWidget(taskId);
+    saveStatus('Отправка подтверждена вручную. AgentDesk будет ждать новый ответ.');
+    return true;
+  }
+
   function renderProviderWidget(taskId = providerTaskId) {
     if (!providerShadow) return;
     if (taskId) providerTaskId = taskId;
@@ -5941,6 +5995,8 @@
           ? 'Не удалось однозначно сопоставить последнее сообщение с поручением. Не отправляй его повторно; сначала проверь историю чата.'
           : 'В истории чата последним пока нет сообщения, совпадающего с поручением. Отправь текст один раз штатной кнопкой и проверь снова.', true);
       }, 'primary full'));
+      card.append(btn('Я видел сообщение — подтвердить отправку', () => confirmProviderSendManually(taskId), 'secondary full'));
+      card.append(make('div', { className: 'ad-hint', text: 'Если сообщение видно в истории, но AgentDesk не может его найти, используй ручное подтверждение. Не нажимай его, если сообщения ещё нет.' }));
     }
     const prompt = make('textarea', { className: 'ad-prompt', value: providerPromptDraft == null ? job.prompt : providerPromptDraft, readOnly: false, placeholder: 'Поручение для исполнителя. Его можно отредактировать перед отправкой.' });
     prompt.addEventListener('input', () => { providerPromptDraft = prompt.value; });
