@@ -225,7 +225,9 @@
     const merged = normalizeState(rawState);
     merged.jobs = merged.jobs.map(job => {
       const snapshot = readGM(`${JOB_STORE_PREFIX}${job.id}`, null);
-      const mergedJob = snapshot && Number(snapshot.updatedAt || 0) >= Number(job.updatedAt || 0)
+      const snapshotIsNewer = snapshot && Number(snapshot.updatedAt || 0) >= Number(job.updatedAt || 0);
+      const terminalJob = ['completed', 'cancelled', 'archived'].includes(job.status);
+      const mergedJob = snapshotIsNewer && (!terminalJob || snapshot.status === job.status)
         ? { ...job, ...snapshot }
         : job;
       return normalizeJob(mergedJob);
@@ -4376,7 +4378,8 @@
 
   function responseContextLimit(job) {
     const request = `${job?.deliverable || ''} ${job?.prompt || ''}`;
-    return /800|1200|900|1400|больш|полный|подроб/i.test(request) ? 12000 : 3500;
+    const longRequest = /\b(?:800|900|1200|1400)\s*[–-]\s*(?:800|900|1200|1400)\b|\b(?:800|900|1200|1400)\s*(?:слов|words|symbols|characters|знаков)\b|больш|полный|подроб/i;
+    return longRequest.test(request) ? 12000 : 3500;
   }
 
   function validateProviderResponse(job, response) {
@@ -4415,6 +4418,8 @@
       const value = Number(editor?.getAttribute?.(attribute));
       if (Number.isFinite(value) && value > 0) return value;
     }
+    const propertyValue = Number(editor?.maxLength);
+    if (Number.isFinite(propertyValue) && propertyValue > 0) return propertyValue;
     return 0;
   }
 
@@ -4441,7 +4446,7 @@
           manualCapturePending: true,
           manualCaptureReason: 'response-validation-failed'
         });
-        return;
+        return false;
       }
     }
     let batchId = '';
@@ -4486,6 +4491,7 @@
     if (changed && provider && provider !== 'ollama' && ['completed', 'cancelled', 'archived'].includes(status)) {
       scheduleNextQueuedProviderJob(provider);
     }
+    return changed;
   }
 
   function showTextDialog(title, content, subtitle = '') {
@@ -5472,6 +5478,7 @@
     if (String(editor.tagName || '').toUpperCase() === 'TEXTAREA') return 'textarea';
     if (String(editor.tagName || '').toUpperCase() === 'INPUT') return 'input';
     if (editor.isContentEditable || editor.getAttribute?.('contenteditable') === 'true') return 'contenteditable';
+    if ('value' in editor && typeof editor.value === 'string') return 'input';
     return 'other';
   }
 
@@ -6240,15 +6247,15 @@
       });
       return;
     }
-    const truncated = response.length > 24000;
+    const truncated = finalResponse.length > 24000;
     const savedResponse = truncated
       ? `${finalResponse.slice(0, 24000)}\n\n[AgentDesk: ответ сокращён до 24000 символов; хвост не сохранён.]`
       : finalResponse;
     if (truncated) updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
-      if (target) { target.responseTruncated = true; target.responseOriginalLength = response.length; target.updatedAt = now(); }
+      if (target) { target.responseTruncated = true; target.responseOriginalLength = finalResponse.length; target.updatedAt = now(); }
     }, false);
-    setJobStatus(taskId, 'completed', savedResponse);
+    if (!setJobStatus(taskId, 'completed', savedResponse)) return;
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) { target.iteration = currentIteration; target.autoIterateCompleted = settings.autoIterateAgents === true; target.pendingFollowup = ''; target.updatedAt = now(); }
@@ -6516,15 +6523,15 @@
           if (!copied) throw new Error('Буфер обмена пуст. Сначала скопируй ответ на сайте.');
           result.value = copied;
           providerResultDraft = copied;
-          setJobStatus(job.id, 'completed', copied);
-          saveStatus('Ответ принят и сохранён. Если включена автопередача, он уйдёт в ChatGPT после завершения всей группы.');
+          if (setJobStatus(job.id, 'completed', copied)) saveStatus('Ответ принят и сохранён. Если включена автопередача, он уйдёт в ChatGPT после завершения всей группы.');
+          else saveStatus('Ответ не прошёл техническую проверку и не был сохранён как завершённый.', true);
         } catch (error) { saveStatus(error.message, true); result.focus(); }
       }, 'primary'));
       resultButtons.append(btn('Передать вставленный текст', () => {
         if (!result.value.trim()) { saveStatus('Сначала вставь ответ модели в поле выше.', true); return; }
         providerResultDraft = result.value.trim();
-        setJobStatus(job.id, 'completed', result.value.trim());
-        saveStatus('Ответ передан AgentDesk.');
+        if (setJobStatus(job.id, 'completed', result.value.trim())) saveStatus('Ответ передан AgentDesk.');
+        else saveStatus('Ответ не прошёл техническую проверку и не был сохранён как завершённый.', true);
       }, 'secondary'));
       card.append(resultButtons);
     }
