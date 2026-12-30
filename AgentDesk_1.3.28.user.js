@@ -103,6 +103,18 @@
     return false;
   }
 
+  function normalizeJob(job) {
+    if (!job || typeof job !== 'object') return job;
+    if (!['completed', 'cancelled', 'archived'].includes(job.status)) return job;
+    if (!job.manualCapturePending && !job.manualCaptureReason && (job.status !== 'cancelled' || !job.error)) return job;
+    return {
+      ...job,
+      manualCapturePending: false,
+      manualCaptureReason: '',
+      ...(job.status === 'cancelled' ? { error: '' } : {})
+    };
+  }
+
   function normalizeState(raw) {
     const base = defaults();
     const input = raw && typeof raw === 'object' ? raw : {};
@@ -118,7 +130,7 @@
       project: { ...base.project, ...(input.project || {}) },
       workflow: { ...base.workflow, ...(input.workflow || {}) },
       automation: { ...base.automation, ...(input.automation || {}), returnedBatchIds: Array.isArray(input.automation?.returnedBatchIds) ? input.automation.returnedBatchIds : [], returnedBatchRevisions: input.automation?.returnedBatchRevisions && typeof input.automation.returnedBatchRevisions === 'object' ? input.automation.returnedBatchRevisions : {}, returningBatchIds: Array.isArray(input.automation?.returningBatchIds) ? input.automation.returningBatchIds : [], returningSince: input.automation?.returningSince && typeof input.automation.returningSince === 'object' ? input.automation.returningSince : {}, failedReturnBatchIds: Array.isArray(input.automation?.failedReturnBatchIds) ? input.automation.failedReturnBatchIds : [], batchRevisions: input.automation?.batchRevisions && typeof input.automation.batchRevisions === 'object' ? input.automation.batchRevisions : {} },
-      jobs: Array.isArray(input.jobs) ? input.jobs : [],
+      jobs: Array.isArray(input.jobs) ? input.jobs.map(normalizeJob) : [],
       agentProfiles: Array.isArray(input.agentProfiles) ? input.agentProfiles.filter(profile => profile && typeof profile.id === 'string' && typeof profile.provider === 'string').slice(-40) : [],
       processedCommandIds: Array.isArray(input.processedCommandIds) ? input.processedCommandIds.slice(-300) : [],
       directiveRegistry: Array.isArray(input.directiveRegistry) ? input.directiveRegistry.filter(item => item && typeof item.conversationId === 'string' && typeof item.signature === 'string').slice(-80) : [],
@@ -193,9 +205,10 @@
     const merged = normalizeState(rawState);
     merged.jobs = merged.jobs.map(job => {
       const snapshot = readGM(`${JOB_STORE_PREFIX}${job.id}`, null);
-      return snapshot && Number(snapshot.updatedAt || 0) >= Number(job.updatedAt || 0)
+      const mergedJob = snapshot && Number(snapshot.updatedAt || 0) >= Number(job.updatedAt || 0)
         ? { ...job, ...snapshot }
         : job;
+      return normalizeJob(mergedJob);
     });
     lastStoreJobsRevision = jobsRevisionKey(rawState?.jobs);
     lastPersistedJobsRevision = jobsRevisionKey(merged.jobs);
@@ -437,7 +450,7 @@
         providerTaskIdSuffix: text(d.providerTaskId).slice(-10),
         providerSendMethod: text(d.providerSendMethod),
         providerSendAt: d.providerSendAt ? new Date(d.providerSendAt).toISOString() : '',
-        providerManualCapturePending: Boolean(d.providerManualCapturePending),
+        providerManualCapturePending: (s.jobs || []).some(job => job.manualCapturePending && !isJobTerminal(job)),
         providerSendVerification: d.providerSendVerification || null,
         providerPromptMatchMethod: text(d.providerPromptMatchMethod),
         lastComposerInsertMode: text(d.lastComposerInsertMode),
@@ -2312,12 +2325,8 @@
 
   function isBatchTerminal(batchJobs) {
     const terminalStatuses = new Set(['completed', 'error', 'cancelled', 'archived']);
-    // A job that ended in an error with manualCapturePending is terminal for
-    // this batch: it must not hold the workflow at round 2/2 forever. The batch
-    // can report the missing reply now; if the user later recovers the answer,
-    // beginManualProviderCapture() reopens the batch with a new revision.
     return Array.isArray(batchJobs) && batchJobs.length > 0 && batchJobs.every(job =>
-      terminalStatuses.has(job.status)
+      terminalStatuses.has(job.status) && !(job.status === 'error' && job.manualCapturePending)
     );
   }
 
@@ -3115,6 +3124,7 @@
             ? `Открой вкладку ${providerLabel}. Проверь, появилось ли поручение в истории и завершился ли ответ. Нажми «Проверить, что я отправил» в панели исполнителя, если запрос уже отправлен.`
             : `Открой вкладку ${providerLabel}. Если текст ещё в поле — нажми штатную кнопку отправки. Когда он появится в истории, AgentDesk начнёт отслеживать ответ.` })
         ]));
+        if (!isJobTerminal(job)) waiting.append(btn(`Отменить поручение «${job.title}»`, () => cancelJob(job.id), 'danger full'));
       });
       waiting.append(btn('Скопировать отладочную информацию', copyDebugReport, 'secondary full'));
       wrap.append(waiting);
@@ -3336,12 +3346,14 @@
   }
 
   function statusLabel(job) {
-    if (job.manualCapturePending) return job.manualCaptureReason === 'watchdog-send-or-response-uncertain' ? 'Нужно проверить отправку или ответ' : 'Ожидает ручной отправки';
-    return ({
+    const labels = {
       queued: 'В очереди провайдера', opening: 'Открываем вкладку', tab_ready: 'Чат подключён',
       prompt_inserted: 'Текст вставлен', send_requested: 'Отправка проверяется', sent: 'Отправлено', generating: 'Генерирует ответ',
       completed: 'Ответ получен', iterating: 'Уточняем ответ', error: 'Ошибка', cancelled: 'Отменено', archived: 'В архиве'
-    })[job.status] || job.status;
+    };
+    if (['completed', 'cancelled', 'archived'].includes(job.status)) return labels[job.status] || job.status;
+    if (job.manualCapturePending) return job.manualCaptureReason === 'watchdog-send-or-response-uncertain' ? 'Нужно проверить отправку или ответ' : 'Ожидает ручной отправки';
+    return labels[job.status] || job.status;
   }
 
   function stageLabel(job) {
@@ -3362,6 +3374,19 @@
   function isJobTerminal(job) {
     return ['completed', 'cancelled', 'archived'].includes(job.status) ||
       (job.status === 'error' && !job.manualCapturePending);
+  }
+
+  function cancelledJobPatch(job, timestamp) {
+    return {
+      ...job,
+      status: 'cancelled',
+      stage: 'CANCELLED',
+      manualCapturePending: false,
+      manualCaptureReason: '',
+      error: '',
+      cancelledAt: timestamp,
+      updatedAt: timestamp
+    };
   }
 
   function closeJobTab(jobId) {
@@ -3431,12 +3456,23 @@
     const job = getState().jobs.find(item => item.id === jobId);
     if (!job || isJobTerminal(job)) return;
     closeJobTab(jobId);
-    setJobStatus(jobId, 'cancelled');
+    let batchId = '';
+    let provider = '';
+    let changed = false;
     updateState(next => {
       const item = next.jobs.find(entry => entry.id === jobId);
-      if (item) { item.cancelledAt = now(); item.updatedAt = now(); item.error = ''; item.stage = 'CANCELLED'; }
-      next.lastHumanStatus = `Поручение «${job.title}» отменено.`;
+      if (!item) return;
+      batchId = item.batchId;
+      provider = item.provider;
+      Object.assign(item, cancelledJobPatch(item, now()));
+      next.lastHumanStatus = `Поручение «${item.title}» отменено.`;
+      changed = true;
     });
+    if (!changed) return;
+    persistJobSnapshot(jobId);
+    recordDiagnosticEvent('job_status_changed', { jobId, provider, status: 'cancelled', message: 'Статус поручения изменён на cancelled.' });
+    if (batchId) maybeAutoReturnBatch(batchId);
+    if (provider && provider !== 'ollama') scheduleNextQueuedProviderJob(provider);
   }
 
   function cancelBatch(batchId) {
@@ -3446,10 +3482,12 @@
     updateState(next => {
       const timestamp = now();
       next.jobs = next.jobs.map(job => job.batchId === batchId && !isJobTerminal(job)
-        ? { ...job, status: 'cancelled', stage: 'CANCELLED', manualCapturePending: false, manualCaptureReason: '', cancelledAt: timestamp, updatedAt: timestamp }
+        ? cancelledJobPatch(job, timestamp)
         : job);
       next.lastHumanStatus = `Отменено поручений в группе: ${jobs.length}.`;
     });
+    const providers = [...new Set(jobs.map(job => job.provider).filter(provider => provider && provider !== 'ollama'))];
+    providers.forEach(provider => scheduleNextQueuedProviderJob(provider));
     maybeAutoReturnBatch(batchId);
   }
 
@@ -3478,7 +3516,10 @@
 
   function clearAllJobs() {
     const s = getState();
-    (s.jobs || []).forEach(job => closeJobTab(job.id));
+    (s.jobs || []).forEach(job => {
+      closeJobTab(job.id);
+      writeGM(`${JOB_STORE_PREFIX}${job.id}`, null);
+    });
     [providerQueueTimers, providerRecoveryTimers, providerStartTimers].forEach(timers => {
       timers.forEach(timer => window.clearTimeout(timer));
       timers.clear();
@@ -3628,9 +3669,11 @@
       activeJobs.forEach(job => closeJobTab(job.id));
       updateState(next => {
         const timestamp = now();
-        next.jobs = next.jobs.map(job => activeJobs.some(active => active.id === job.id) ? { ...job, status: 'cancelled', stage: 'CANCELLED', cancelledAt: timestamp, updatedAt: timestamp } : job);
+        next.jobs = next.jobs.map(job => activeJobs.some(active => active.id === job.id) ? cancelledJobPatch(job, timestamp) : job);
         next.lastHumanStatus = `Отменено поручений: ${activeJobs.length}.`;
       });
+      const providers = [...new Set(activeJobs.map(job => job.provider).filter(provider => provider && provider !== 'ollama'))];
+      providers.forEach(provider => scheduleNextQueuedProviderJob(provider));
       batches.forEach(id => maybeAutoReturnBatch(id));
     }, 'danger small'));
     if (terminalJobs.length) bulkRow.append(btn(`Архивировать завершённые (${terminalJobs.length})`, () => updateState(next => {
@@ -4003,6 +4046,25 @@
       ['send-not-confirmed', 'watchdog-send-or-response-uncertain', 'resume-after-reload'].includes(job.manualCaptureReason);
   }
 
+  function syncQueuedProviderBlockers(provider, providerJobs, slotOwner) {
+    const blockedBy = slotOwner?.id || '';
+    const reason = slotOwner
+      ? `Ожидает освобождения слота ${PROVIDERS[provider]?.label || provider}: «${slotOwner.title || slotOwner.id}» (${statusLabel(slotOwner)})`
+      : '';
+    const queued = providerJobs.filter(job => job.status === 'queued');
+    if (!queued.some(job => job.queueBlockedBy !== blockedBy || job.queueBlockedReason !== reason)) return;
+    updateState(next => {
+      next.jobs.forEach(job => {
+        if (job.provider !== provider || job.status !== 'queued') return;
+        if (job.queueBlockedBy === blockedBy && job.queueBlockedReason === reason) return;
+        job.queueBlockedBy = blockedBy;
+        job.queueBlockedReason = reason;
+        job.updatedAt = now();
+      });
+    }, false);
+    refreshVisibleUI();
+  }
+
   function scheduleNextQueuedProviderJob(provider, delay = 0) {
     const name = String(provider || '').toLowerCase();
     if (!name || name === 'ollama' || providerQueueTimers.has(name)) return false;
@@ -4011,7 +4073,9 @@
       providerQueueTimers.delete(name);
       const s = getState();
       const providerJobs = (s.jobs || []).filter(job => job.provider === name);
-      if (providerJobs.some(providerJobOccupiesSlot)) return;
+      const slotOwner = providerJobs.find(providerJobOccupiesSlot) || null;
+      syncQueuedProviderBlockers(name, providerJobs, slotOwner);
+      if (slotOwner) return;
       const next = providerJobs
         .filter(job => job.status === 'queued' && Number(job.providerCooldownUntil || 0) <= now())
         .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0))[0];
