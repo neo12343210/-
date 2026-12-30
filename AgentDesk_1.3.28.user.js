@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AgentDesk — браузерные субагенты
 // @namespace    local.agentdesk
-// @version      1.3.28
+// @version      1.3.29
 // @description  Координатор специалистов: epoch-отмена, SPA-восстановление, понятный контекст и безопасные вкладки.
 // @author       AgentDesk
 // @match        https://chatgpt.com/*
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.3.28'; // 1.3.28: epoch cancellation, SPA recovery, clearer agent context, and optional tab cleanup.
+  const VERSION = '1.3.29'; // 1.3.29: lifecycle validation, provider adapters, monitoring, and bounded recovery.
   const STORE_KEY = 'agentdesk.shared.v1';
   const JOB_STORE_PREFIX = 'agentdesk.job.v1.';
   const BATCH_RETURN_RECEIPT_PREFIX = 'agentdesk.batch.returned.v1.';
@@ -38,6 +38,25 @@
     deepseek: { label: 'DeepSeek', url: 'https://chat.deepseek.com/', host: /(^|\.)deepseek\.com$/i },
     gemini: { label: 'Gemini', url: 'https://gemini.google.com/app', host: /(^|\.)google\.com$/i },
     ollama: { label: 'Ollama', url: '', host: null }
+  };
+  const JOB_TRANSITIONS = {
+    queued: ['opening', 'completed', 'error', 'cancelled', 'archived'],
+    opening: ['tab_ready', 'prompt_inserted', 'send_requested', 'queued', 'completed', 'error', 'cancelled', 'archived'],
+    tab_ready: ['opening', 'prompt_inserted', 'send_requested', 'completed', 'error', 'cancelled', 'archived'],
+    prompt_inserted: ['tab_ready', 'send_requested', 'completed', 'error', 'cancelled', 'archived'],
+    send_requested: ['queued', 'sent', 'generating', 'completed', 'error', 'cancelled', 'archived'],
+    sent: ['generating', 'iterating', 'completed', 'error', 'cancelled', 'archived'],
+    generating: ['sent', 'iterating', 'completed', 'error', 'cancelled', 'archived'],
+    iterating: ['send_requested', 'completed', 'error', 'cancelled', 'archived'],
+    error: ['queued', 'sent', 'completed', 'cancelled', 'archived'],
+    completed: ['archived'],
+    cancelled: ['queued', 'archived'],
+    archived: []
+  };
+  const JOB_DEFAULT_STAGES = {
+    queued: 'queued', opening: 'prepared', tab_ready: 'prepared', prompt_inserted: 'prompt_inserted',
+    send_requested: 'send_attempted', sent: 'send_confirmed', generating: 'generating', iterating: 'iterating',
+    completed: 'response_saved', error: 'FAILED', cancelled: 'CANCELLED', archived: 'archived'
   };
 
   const clone = value => JSON.parse(JSON.stringify(value));
@@ -73,7 +92,7 @@
       },
       project: { name: '', requirements: '', context: '', includeContext: true },
       workflow: { id: '', active: false, mode: 'agents', agentRounds: 0, gptIterations: 0, autoMessages: 0, pendingPrompt: '', status: 'idle', startedAt: 0 },
-      automation: { returnedBatchIds: [], returnedBatchRevisions: {}, returningBatchIds: [], returningSince: {}, failedReturnBatchIds: [], batchRevisions: {} },
+      automation: { returnedBatchIds: [], returnedBatchRevisions: {}, returningBatchIds: [], returningSince: {}, failedReturnBatchIds: [], batchRevisions: {}, batchReturnAttempts: {} },
       jobs: [],
       agentProfiles: [],
       processedCommandIds: [],
@@ -129,7 +148,7 @@
       },
       project: { ...base.project, ...(input.project || {}) },
       workflow: { ...base.workflow, ...(input.workflow || {}) },
-      automation: { ...base.automation, ...(input.automation || {}), returnedBatchIds: Array.isArray(input.automation?.returnedBatchIds) ? input.automation.returnedBatchIds : [], returnedBatchRevisions: input.automation?.returnedBatchRevisions && typeof input.automation.returnedBatchRevisions === 'object' ? input.automation.returnedBatchRevisions : {}, returningBatchIds: Array.isArray(input.automation?.returningBatchIds) ? input.automation.returningBatchIds : [], returningSince: input.automation?.returningSince && typeof input.automation.returningSince === 'object' ? input.automation.returningSince : {}, failedReturnBatchIds: Array.isArray(input.automation?.failedReturnBatchIds) ? input.automation.failedReturnBatchIds : [], batchRevisions: input.automation?.batchRevisions && typeof input.automation.batchRevisions === 'object' ? input.automation.batchRevisions : {} },
+      automation: { ...base.automation, ...(input.automation || {}), returnedBatchIds: Array.isArray(input.automation?.returnedBatchIds) ? input.automation.returnedBatchIds : [], returnedBatchRevisions: input.automation?.returnedBatchRevisions && typeof input.automation.returnedBatchRevisions === 'object' ? input.automation.returnedBatchRevisions : {}, returningBatchIds: Array.isArray(input.automation?.returningBatchIds) ? input.automation.returningBatchIds : [], returningSince: input.automation?.returningSince && typeof input.automation.returningSince === 'object' ? input.automation.returningSince : {}, failedReturnBatchIds: Array.isArray(input.automation?.failedReturnBatchIds) ? input.automation.failedReturnBatchIds : [], batchRevisions: input.automation?.batchRevisions && typeof input.automation.batchRevisions === 'object' ? input.automation.batchRevisions : {}, batchReturnAttempts: input.automation?.batchReturnAttempts && typeof input.automation.batchReturnAttempts === 'object' ? input.automation.batchReturnAttempts : {} },
       jobs: Array.isArray(input.jobs) ? input.jobs.map(normalizeJob) : [],
       agentProfiles: Array.isArray(input.agentProfiles) ? input.agentProfiles.filter(profile => profile && typeof profile.id === 'string' && typeof profile.provider === 'string').slice(-40) : [],
       processedCommandIds: Array.isArray(input.processedCommandIds) ? input.processedCommandIds.slice(-300) : [],
@@ -169,6 +188,7 @@
   const batchLockOwner = uid();
   const batchLockTokens = new Map();
   const batchPendingTokens = new Map();
+  const batchReturnTimers = new Map();
   let conversationNonce = 'new';
   let lastRouteConversationId = '';
   let hadUserMessages = false;
@@ -290,7 +310,10 @@
           state = mergeJobSnapshots(value);
           if (remote) {
             refreshVisibleUI();
-            if (pageKind === 'chat') maybeAutoReturnReadyBatch();
+            if (pageKind === 'chat') {
+              resumeQueuedProviderJobs();
+              maybeAutoReturnReadyBatch();
+            }
           }
         }
       });
@@ -401,7 +424,10 @@
       completedAt: job.completedAt ? new Date(job.completedAt).toISOString() : '',
       promptLength: String(job.prompt || '').length,
       responseLength: String(job.response || '').length,
-      partialResponse: Boolean(job.partialResponse)
+      partialResponse: Boolean(job.partialResponse),
+      validation: job.validation ? { status: job.validation.status, issues: job.validation.issues || [] } : null,
+      lifecycleRevision: Number(job.lifecycleRevision || 0),
+      lastTransition: Array.isArray(job.lifecycleHistory) ? job.lifecycleHistory[job.lifecycleHistory.length - 1] || null : null
     });
     const inspection = d.providerInspection && typeof d.providerInspection === 'object' ? d.providerInspection : null;
     const report = {
@@ -431,7 +457,7 @@
       currentBatch: {
         idSuffix: text(s.currentBatchId).slice(-10),
         jobs: (s.jobs || []).filter(job => job.batchId === s.currentBatchId && s.currentBatchId).length,
-        manualPending: (s.jobs || []).filter(job => job.batchId === s.currentBatchId && s.currentBatchId && job.manualCapturePending).length,
+        manualPending: (s.jobs || []).filter(job => job.batchId === s.currentBatchId && s.currentBatchId && job.manualCapturePending && !isJobTerminal(job)).length,
         returned: Boolean(s.automation?.returnedBatchIds?.includes(s.currentBatchId)),
         returning: Boolean(s.automation?.returningBatchIds?.includes(s.currentBatchId)),
         revision: Number(s.automation?.batchRevisions?.[s.currentBatchId] || 0)
@@ -450,14 +476,15 @@
         providerTaskIdSuffix: text(d.providerTaskId).slice(-10),
         providerSendMethod: text(d.providerSendMethod),
         providerSendAt: d.providerSendAt ? new Date(d.providerSendAt).toISOString() : '',
+        providerComposerInsertMode: text(d.providerComposerInsertMode),
+        providerComposerInsertOk: d.providerComposerInsertOk == null ? null : Boolean(d.providerComposerInsertOk),
+        providerComposerInsertNote: text(d.providerComposerInsertNote).slice(0, 220),
         providerManualCapturePending: (s.jobs || []).some(job => job.manualCapturePending && !isJobTerminal(job)),
         providerSendVerification: d.providerSendVerification || null,
         providerPromptMatchMethod: text(d.providerPromptMatchMethod),
         lastComposerInsertMode: text(d.lastComposerInsertMode),
         lastComposerInsertOk: d.lastComposerInsertOk ?? null,
         providerInspection: inspection,
-        providerSendVerification: d.providerSendVerification || null,
-        providerPromptMatchMethod: text(d.providerPromptMatchMethod),
         providerBusyNotice: text(d.providerBusyNotice).slice(0, 180),
         providerBusyDetectedAt: d.providerBusyDetectedAt ? new Date(d.providerBusyDetectedAt).toISOString() : '',
         lastSendButtonInspection
@@ -1263,16 +1290,7 @@
       return [promptAnchor];
     }
 
-    // When this build has a snapshot for the latest sent prompt, never fall back
-    // to an older directive-bearing turn. Doing so could bind a new assistant
-    // response to the first user message in the conversation. Legacy chats with
-    // no prompt snapshot may still use the one-time directive anchor below.
     const latestPromptSnapshot = normalizedMessage(getState().workflow?.latestUserPrompt || '');
-    if (latestPromptSnapshot) {
-      lastUserDetectionMethod = 'not-found';
-      return [];
-    }
-
     const directiveBlocks = queryOpenShadowRoots('pre, code').filter(node =>
       String(node.textContent || '').includes(INTERNAL_MARKER) &&
       !node.closest?.('#agentdesk-chat-host, #agentdesk-provider-host')
@@ -1282,7 +1300,19 @@
       const message = closestDirectiveMessage(block);
       if (message) directiveMessages.add(message);
     });
-    if (directiveMessages.size) {
+    const currentWorkflowId = text(getState().workflow?.id);
+    const currentDirectiveMessages = [...directiveMessages].filter(message => {
+      const raw = String(message.textContent || message.innerText || '');
+      if (!raw.includes(INTERNAL_MARKER) || !/WORKFLOW_ID|agentdesk-protocol/i.test(raw)) return false;
+      if (explicitMessageRole(message) === 'assistant') return false;
+      if (currentWorkflowId) return raw.includes(currentWorkflowId);
+      return !latestPromptSnapshot || normalizedMessage(raw).includes(latestPromptSnapshot);
+    });
+    if (currentDirectiveMessages.length) {
+      lastUserDetectionMethod = latestPromptSnapshot ? 'directive-block-anchor-current' : 'directive-block-anchor';
+      return currentDirectiveMessages.sort(compareDomOrder);
+    }
+    if (directiveMessages.size && !latestPromptSnapshot) {
       lastUserDetectionMethod = 'directive-block-anchor';
       return [...directiveMessages].sort(compareDomOrder);
     }
@@ -1668,7 +1698,9 @@
   }
 
   function jobFromTask(task, command, batchId = '', conversationId = '') {
-    const profile = resolveAgentProfile(task.provider, text(task.agent_profile_id));
+    const requestedProfileId = text(task.agent_profile_id);
+    const profile = resolveAgentProfile(task.provider, requestedProfileId);
+    const profileMissing = Boolean(requestedProfileId && !profile);
     const rawPrompt = text(task.prompt);
     const effectivePrompt = profile?.instructions
       ? `ПОСТОЯННЫЙ ПРОФИЛЬ ИСПОЛНИТЕЛЯ: ${profile.name}\nРОЛЬ И СПЕЦИАЛИЗАЦИЯ:\n${profile.instructions}\n\nТЕКУЩЕЕ ПОРУЧЕНИЕ:\n${rawPrompt}`
@@ -1683,6 +1715,8 @@
       agentId: task.id,
       provider: String(task.provider).toLowerCase(),
       agentProfileId: profile?.id || '',
+      profileFallback: profileMissing,
+      profileFallbackReason: profileMissing ? `Постоянный профиль «${requestedProfileId}» не найден. Использован общий исполнитель ${String(task.provider).toLowerCase()} без сохранения роли профиля.` : '',
       taskSignature: taskSignatureForTask(task),
       title: text(task.title),
       prompt: effectivePrompt,
@@ -1934,7 +1968,7 @@
     const invalidProfileTasks = uniqueTasks.filter(task =>
       text(task.agent_profile_id) && !resolveAgentProfile(task.provider, text(task.agent_profile_id))
     );
-    const usableTasks = uniqueTasks.filter(task => !invalidProfileTasks.includes(task));
+    const usableTasks = uniqueTasks;
     const batchId = uid();
     const directiveMetadata = latestDirective;
     const workflowProviderScope = s.workflow?.id === workflowId && s.workflow?.sourceConversationId === sourceConversationId
@@ -1952,7 +1986,7 @@
     const allowedTasks = [...allowedUsableTasks, ...fallbackTasks].slice(0, MAX_PARALLEL_TASKS);
     const disabledTasks = uniqueTasks.filter(task => !effectiveProviderSet.has(String(task.provider).toLowerCase()));
     const rejectedTaskMap = new Map();
-    for (const task of [...disabledTasks, ...invalidProfileTasks]) {
+    for (const task of disabledTasks) {
       const key = `${String(task.provider || '').toLowerCase()}|${text(task.id)}|${text(task.agent_profile_id)}`;
       if (!rejectedTaskMap.has(key)) rejectedTaskMap.set(key, task);
     }
@@ -1961,9 +1995,7 @@
       agentProfileId: text(task.agent_profile_id),
       taskSignature: taskSignatureForTask(task),
       status: 'error',
-      error: !effectiveProviderSet.has(String(task.provider).toLowerCase())
-        ? `${task.provider} отключён в настройках.`
-        : `Постоянный профиль «${text(task.agent_profile_id)}» не найден, отключён или не относится к ${task.provider}. Поручение не перенаправлено в другой профиль.`
+      error: `${task.provider} отключён в настройках.`
     }));
     const newJobs = allowedTasks.map(task => jobFromTask({ ...task, workflowId }, { ...command, workflow_id: workflowId }, batchId, sourceConversationId));
     updateState(next => {
@@ -1975,6 +2007,7 @@
         ...(next.diagnostics || {}),
         commandAt: now(),
         commandSummary: command.summary,
+        profileFallbackCount: invalidProfileTasks.length,
         providerAttachedAt: 0,
         providerName: '',
         providerTaskId: '',
@@ -1982,7 +2015,7 @@
       };
       next.jobs = retainDispatchJobs(next.jobs, newJobs, rejectedJobs);
       next.lastHumanStatus = newJobs.length
-        ? `Команда принята один раз. Запущено ${newJobs.length} поручений для ${new Set(newJobs.map(job => job.provider)).size} исполнителей${fallbackTasks.length ? `; автоматически добавлен резервный исполнитель: ${fallbackTasks[0].provider}` : ''}${removedDuplicates ? `; одинаковых заданий объединено: ${removedDuplicates}` : ''}.`
+        ? `Команда принята один раз. Запущено ${newJobs.length} поручений для ${new Set(newJobs.map(job => job.provider)).size} исполнителей${fallbackTasks.length ? `; автоматически добавлен резервный исполнитель: ${fallbackTasks[0].provider}` : ''}${removedDuplicates ? `; одинаковых заданий объединено: ${removedDuplicates}` : ''}${invalidProfileTasks.length ? `; отсутствующие профили заменены общим исполнителем: ${invalidProfileTasks.length}` : ''}.`
         : 'Команда распознана, но все назначенные исполнители отключены в настройках.';
     });
     hideAssistantProtocolBlocks();
@@ -2519,6 +2552,7 @@
       next.automation.returningBatchIds = (next.automation.returningBatchIds || []).filter(id => id !== batchId);
       delete next.automation.returningSince?.[batchId];
       next.automation.failedReturnBatchIds = (next.automation.failedReturnBatchIds || []).filter(id => id !== batchId);
+      if (next.automation.batchReturnAttempts) delete next.automation.batchReturnAttempts[batchId];
       next.jobs = (next.jobs || []).map(job => job.batchId === batchId ? { ...job, stage: 'returned_to_chatgpt' } : job);
       next.lastHumanStatus = source === 'send-confirmed'
         ? 'Пакет результатов подтверждён в истории ChatGPT. Повторная подготовка этой ревизии отключена.'
@@ -2527,6 +2561,8 @@
       acceptedRevision = revision;
     }, refresh);
     if (accepted) {
+      const returnTimer = batchReturnTimers.get(batchId);
+      if (returnTimer) { window.clearTimeout(returnTimer); batchReturnTimers.delete(batchId); }
       writeGM(batchReturnReceiptKey(batchId, acceptedRevision), { batchId, revision: acceptedRevision, confirmedAt: now(), source });
       clearBatchReturnPending(batchId, acceptedRevision, true);
       releaseBatchReturnLock(batchId);
@@ -2548,6 +2584,18 @@
       return true;
     }
     return false;
+  }
+
+  function scheduleBatchReturnRecovery(batchId, delay = 5000) {
+    if (!batchId || batchReturnTimers.has(batchId)) return;
+    const timer = window.setTimeout(() => {
+      batchReturnTimers.delete(batchId);
+      const current = getState();
+      const attempts = Number(current.automation.batchReturnAttempts?.[batchId] || 0);
+      if (!attempts || attempts >= 3 || isBatchAlreadyReturned(batchId)) return;
+      maybeAutoReturnBatch(batchId);
+    }, delay);
+    batchReturnTimers.set(batchId, timer);
   }
 
   function maybeAutoReturnBatch(batchId) {
@@ -2603,10 +2651,17 @@
             });
             return;
           }
+          const attempt = Number(getState().automation.batchReturnAttempts?.[batchId] || 0) + 1;
           updateState(next => {
-            next.automation.failedReturnBatchIds = [...new Set([...(next.automation.failedReturnBatchIds || []), batchId])].slice(-50);
-            next.lastHumanStatus = `Исполнители завершили работу, но отчёт не удалось отправить в ChatGPT (${reason}). Ответы сохранены в AgentDesk; можно передать их вручную.`;
+            next.automation.batchReturnAttempts = { ...(next.automation.batchReturnAttempts || {}), [batchId]: attempt };
+            next.automation.failedReturnBatchIds = attempt >= 3
+              ? [...new Set([...(next.automation.failedReturnBatchIds || []), batchId])].slice(-50)
+              : (next.automation.failedReturnBatchIds || []).filter(id => id !== batchId);
+            next.lastHumanStatus = attempt >= 3
+              ? `Отчёт не удалось отправить в ChatGPT (${reason}). Ответы сохранены; после 3 попыток требуется ручная передача.`
+              : `Отчёт не удалось отправить в ChatGPT (${reason}). Автоматическая попытка ${attempt}/3 будет выполнена позже.`;
           });
+          if (attempt < 3) scheduleBatchReturnRecovery(batchId, 5000 * attempt);
         }
       }, { kind: 'batch-results', batchId, batchRevision, includeDirective: false, expectedLead: batchConfirmationMarker(batchId) });
       if (!started) releaseBatchReturn(batchId);
@@ -3075,6 +3130,34 @@
   }
 
 
+  function buildExecutionMonitor() {
+    const s = getState();
+    const batchJobs = (s.jobs || []).filter(job => job.batchId && job.batchId === s.currentBatchId);
+    if (!batchJobs.length) return null;
+    const taskSuffixes = new Set(batchJobs.map(job => String(job.id || '').slice(-10)));
+    const events = (Array.isArray(s.diagnostics?.events) ? s.diagnostics.events : []).filter(event => taskSuffixes.has(event.task));
+    const card = section('Выполнение', 'Подтверждённые этапы и последние события. Открытие сайта само по себе отправкой не считается.');
+    batchJobs.slice().sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)).slice(0, 3).forEach(job => {
+      const started = Number(job.sentAt || job.openRequestedAt || job.createdAt || 0);
+      const elapsed = started ? `${Math.max(0, Math.round((now() - started) / 1000))} с` : '';
+      const taskSuffix = String(job.id || '').slice(-10);
+      const lastEvent = events.filter(event => event.task === taskSuffix).slice(-1)[0];
+      card.append(make('div', { className: 'ad-callout' }, [
+        make('strong', { text: `${job.agentId || job.id} · ${PROVIDERS[job.provider]?.label || job.provider} · ${statusLabel(job)}` }),
+        make('span', { text: [stageLabel(job), elapsed, lastEvent?.message].filter(Boolean).join(' · ') })
+      ]));
+    });
+    if (events.length) {
+      const details = make('details', { className: 'ad-debug-details' });
+      details.append(make('summary', { text: `Последние события (${events.length})` }));
+      events.slice(-6).reverse().forEach(event => {
+        details.append(make('div', { className: 'ad-hint', text: `${formatJobTime(event.at)} · ${event.event}${event.task ? ` · ${event.task}` : ''} · ${event.message}` }));
+      });
+      card.append(details);
+    }
+    return card;
+  }
+
   function buildWorkTab() {
     const s = getState();
     const run = directiveRunSettings(s);
@@ -3100,7 +3183,7 @@
 
     const jobs = s.jobs.filter(job => job.status !== 'archived' && (!s.currentBatchId || job.batchId === s.currentBatchId));
     const active = jobs.filter(job => !isJobTerminal(job) && !job.manualCapturePending);
-    const manualPending = jobs.filter(job => job.manualCapturePending);
+    const manualPending = jobs.filter(job => job.manualCapturePending && !isJobTerminal(job));
     const completed = jobs.filter(job => job.status === 'completed');
     const failed = jobs.filter(job => ['error', 'cancelled'].includes(job.status) && !job.manualCapturePending);
     const summary = section('Текущая работа', 'Здесь только текущие поручения и их понятный статус.');
@@ -3108,12 +3191,15 @@
       make('span', { className: 'ad-pill', text: `${active.length} в процессе` }),
       make('span', { className: 'ad-pill warn', text: `${manualPending.length} нужно действие` }),
       make('span', { className: 'ad-pill ok', text: `${completed.length} ответов` }),
-      make('span', { className: 'ad-pill', text: `${failed.length} ошибок` })
+      make('span', { className: 'ad-pill', text: `${failed.length} ошибок` }),
+      ...(jobs.some(job => job.validation && job.validation.status !== 'passed') ? [make('span', { className: 'ad-pill warn', text: `${jobs.filter(job => job.validation && job.validation.status !== 'passed').length} на проверку` })] : [])
     ]));
     if (!jobs.length) summary.append(make('div', { className: 'ad-empty', text: 'Пока нет поручений. Просто отправь задачу в ChatGPT — AgentDesk подключит исполнителей, когда это действительно поможет.' }));
     else jobs.slice(-4).reverse().forEach(job => summary.append(makeJobCard(job, true)));
     if (jobs.length) summary.append(btn('Все поручения и ответы', () => { activeTab = 'jobs'; renderChatPanel(); }, 'quiet full'));
     wrap.append(summary);
+    const executionMonitor = buildExecutionMonitor();
+    if (executionMonitor) wrap.append(executionMonitor);
     if (manualPending.length) {
       const waiting = section('Нужно действие', 'Не удалось надёжно подтвердить отправку или получение ответа. Проверь вкладку исполнителя; AgentDesk не отправит поручение повторно автоматически.');
       manualPending.forEach(job => {
@@ -3324,7 +3410,7 @@
     card.append(line('Ответов / блоков ответа найдено', String(d.assistantCount || 0)));
     card.append(line('Блоков кода после запроса', String(d.candidateCount || 0)));
     card.append(line('Способ поиска ответа', d.scanMethod === 'code-block-fallback' ? 'резервный: блок кода' : d.scanMethod === 'message-selectors' ? 'по сообщению' : d.scanMethod === 'explicit-role-turn-fallback' || d.scanMethod === 'previous-turn-workflow-match' ? 'по структуре диалога' : 'не определён'));
-    const userDetectionLabels = { 'message-role-selectors': 'по атрибутам автора', 'explicit-role-turn-fallback': 'по явной роли в контейнере диалога', 'directive-block-anchor': 'по служебной директиве', 'prompt-content-anchor': 'по тексту реально отправленного запроса', 'previous-turn-workflow-match': 'по явной роли и workflow ID', 'not-found': 'не найдено' };
+    const userDetectionLabels = { 'message-role-selectors': 'по атрибутам автора', 'explicit-role-turn-fallback': 'по явной роли в контейнере диалога', 'directive-block-anchor': 'по служебной директиве', 'directive-block-anchor-current': 'по актуальному directive и workflow ID', 'prompt-content-anchor': 'по тексту реально отправленного запроса', 'previous-turn-workflow-match': 'по явной роли и workflow ID', 'not-found': 'не найдено' };
     card.append(line('Поиск сообщения пользователя', userDetectionLabels[d.userDetectionMethod] || userDetectionLabels[lastUserDetectionMethod] || 'не определён'));
     card.append(line('Сообщений пользователя найдено', String(d.userMessageCount ?? getUserMessageNodes().length)));
     card.append(line('Команда в последней проверке', d.lastScanAt ? (d.commandFoundInLastScan ? 'найдена' : 'не найдена') : 'проверки ещё не было'));
@@ -3376,11 +3462,37 @@
       (job.status === 'error' && !job.manualCapturePending);
   }
 
+  function transitionJob(job, nextStatus, options = {}) {
+    if (!job || !nextStatus) return false;
+    const currentStatus = job.status || 'queued';
+    const at = Number(options.at || now());
+    if (currentStatus === nextStatus) {
+      if (options.stage) job.stage = options.stage;
+      job.updatedAt = at;
+      return true;
+    }
+    const allowed = JOB_TRANSITIONS[currentStatus] || [];
+    if (!allowed.includes(nextStatus) && !options.force) return false;
+    job.status = nextStatus;
+    job.stage = options.stage || JOB_DEFAULT_STAGES[nextStatus] || job.stage || 'unknown';
+    job.updatedAt = at;
+    if (['completed', 'cancelled', 'archived'].includes(nextStatus)) {
+      job.manualCapturePending = false;
+      job.manualCaptureReason = '';
+    }
+    if (!Array.isArray(job.lifecycleHistory)) job.lifecycleHistory = [];
+    else job.lifecycleHistory = [...job.lifecycleHistory];
+    job.lifecycleHistory.push({ from: currentStatus, to: nextStatus, at, reason: text(options.reason) });
+    job.lifecycleHistory = job.lifecycleHistory.slice(-40);
+    job.lifecycleRevision = Number(job.lifecycleRevision || 0) + 1;
+    return true;
+  }
+
   function cancelledJobPatch(job, timestamp) {
+    const patched = { ...job };
+    transitionJob(patched, 'cancelled', { at: timestamp, stage: 'CANCELLED', reason: 'user-cancelled' });
     return {
-      ...job,
-      status: 'cancelled',
-      stage: 'CANCELLED',
+      ...patched,
       manualCapturePending: false,
       manualCaptureReason: '',
       error: '',
@@ -3428,9 +3540,10 @@
       if (!job || ['completed', 'cancelled', 'archived'].includes(job.status)) return;
       batchId = job.batchId;
       provider = job.provider;
-      job.status = 'error';
+      const manualCapturePending = options.manualCapturePending === true;
+      if (!transitionJob(job, 'error', { stage: manualCapturePending ? 'UNKNOWN' : 'FAILED', reason: text(message) })) return;
       job.error = text(message) || 'Неизвестная ошибка.';
-      job.manualCapturePending = options.manualCapturePending === true;
+      job.manualCapturePending = manualCapturePending;
       job.manualCaptureReason = job.manualCapturePending ? text(options.manualCaptureReason) : '';
       job.stage = job.manualCapturePending ? 'UNKNOWN' : 'FAILED';
       if (Number(options.providerCooldownMs) > 0) job.providerCooldownUntil = now() + Number(options.providerCooldownMs);
@@ -3498,7 +3611,8 @@
       if (!job || !isJobTerminal(job) || job.status === 'archived') return;
       batchId = job.batchId;
       job.archivedFromStatus = job.status;
-      job.status = 'archived'; job.archivedAt = now(); job.updatedAt = now();
+      transitionJob(job, 'archived', { force: true, reason: 'archive' });
+      job.archivedAt = now(); job.updatedAt = now();
       next.lastHumanStatus = `Поручение «${job.title}» перемещено в архив.`;
     });
     if (batchId) maybeAutoReturnBatch(batchId);
@@ -3520,7 +3634,7 @@
       closeJobTab(job.id);
       writeGM(`${JOB_STORE_PREFIX}${job.id}`, null);
     });
-    [providerQueueTimers, providerRecoveryTimers, providerStartTimers].forEach(timers => {
+    [providerQueueTimers, providerRecoveryTimers, providerStartTimers, batchReturnTimers].forEach(timers => {
       timers.forEach(timer => window.clearTimeout(timer));
       timers.clear();
     });
@@ -3560,6 +3674,7 @@
         item.responseHistory.push({ at: retryAt, text: item.response, partial: Boolean(item.partialResponse) });
         item.responseHistory = item.responseHistory.slice(-5);
       }
+      transitionJob(item, 'queued', { at: retryAt, force: true, stage: 'queued', reason: 'retry' });
       Object.assign(item, {
         status: 'queued', stage: 'queued', epoch: Number(getState().epoch || 0), error: '', response: '', partialResponse: false, responseTruncated: false,
         cancelledAt: 0, openedAt: 0, openRequestedAt: 0, providerReadyAt: 0, promptInsertedAt: 0,
@@ -3594,6 +3709,7 @@
     const contextLabel = profile ? `Профиль: ${profile.name}` : `Провайдер: ${PROVIDERS[job.provider]?.label || job.provider}`;
     const contextPreview = job.prompt.replace(/\s+/g, ' ').slice(0, 140);
     card.append(make('div', { className: 'ad-job-meta', text: `Контекст: ${contextLabel} · ${contextPreview}${job.prompt.length > 140 ? '…' : ''}` }));
+    if (job.profileFallbackReason) card.append(make('div', { className: 'ad-callout warn', text: job.profileFallbackReason }));
     if (job.queueBlockedReason) card.append(make('div', { className: 'ad-hint', text: job.queueBlockedReason }));
     if (job.queueNotice) card.append(make('div', { className: 'ad-hint', text: `Ожидание: ${job.queueNotice}` }));
     if (compact && job.response) {
@@ -3601,9 +3717,17 @@
       card.append(make('div', { className: 'ad-job-response-preview', text: preview }));
       card.append(btn('Открыть ответ', () => showResponse(job.id), 'quiet small'));
     }
+    if (compact && job.validation) {
+      const validationText = [validationStatusLabel(job.validation), ...(job.validation.issues || []).slice(0, 1).map(issue => issue.message)].filter(Boolean).join(' · ');
+      card.append(make('div', { className: `ad-hint ${job.validation.status === 'passed' ? '' : 'warn'}`, text: `Проверка: ${validationText}` }));
+    }
     if (!compact) {
       card.append(make('div', { className: 'ad-job-desc', text: job.deliverable || job.notes || job.prompt.slice(0, 400) }));
       if (job.error) card.append(make('div', { className: 'ad-hint', text: job.manualCapturePending ? `Автоматическая отправка не подтверждена: ${job.error}` : `Ошибка: ${job.error}` }));
+      if (job.validation) {
+        const validationText = [validationStatusLabel(job.validation), ...(job.validation.issues || []).map(issue => issue.message)].filter(Boolean).join(' · ');
+        card.append(make('div', { className: `ad-callout ${job.validation.status === 'passed' ? '' : 'warn'}`, text: `Проверка: ${validationText}` }));
+      }
       if (job.manualCapturePending) card.append(make('div', { className: 'ad-hint', text: 'Пакет не будет считаться завершённым, пока не будет обнаружена ручная отправка или ты не отменишь поручение. AgentDesk не отправляет этот текст повторно автоматически.' }));
       const actions = make('div', { className: 'ad-row ad-job-actions' });
       const blockingJob = job.queueBlockedBy ? getState().jobs.find(item => item.id === job.queueBlockedBy) : null;
@@ -3848,6 +3972,9 @@
     const autoContinue = make('input', { type: 'checkbox', checked: Boolean(s.settings.autoContinueGPT) });
     autoContinue.addEventListener('change', () => updateState(next => { next.settings.autoContinueGPT = autoContinue.checked; }));
     automation.append(make('label', { className: 'ad-check' }, [autoContinue, 'Автоматически отправлять следующие итерации ChatGPT в цикле доработки']));
+    const autoIterate = make('input', { type: 'checkbox', checked: Boolean(s.settings.autoIterateAgents) });
+    autoIterate.addEventListener('change', () => updateState(next => { next.settings.autoIterateAgents = autoIterate.checked; }));
+    automation.append(make('label', { className: 'ad-check' }, [autoIterate, 'Автоматически уточнять ответ субагента с учётом технических замечаний (с лимитом итераций)']));
     const followups = make('input', { type: 'checkbox', checked: s.settings.allowAgentFollowups !== false });
     followups.addEventListener('change', () => updateState(next => { next.settings.allowAgentFollowups = followups.checked; }));
     automation.append(make('label', { className: 'ad-check' }, [followups, 'Разрешать новые раунды уточнений (они также автоматически рассылаются включённым исполнителям)']));
@@ -4065,13 +4192,14 @@
     refreshVisibleUI();
   }
 
-  function scheduleNextQueuedProviderJob(provider, delay = 0) {
+  function scheduleNextQueuedProviderJob(provider, delay = 0, force = false) {
     const name = String(provider || '').toLowerCase();
     if (!name || name === 'ollama' || providerQueueTimers.has(name)) return false;
     const wait = Math.max(0, Number(delay) || 0);
     const timer = window.setTimeout(() => {
       providerQueueTimers.delete(name);
       const s = getState();
+      if (s.settings.autoOpenTabs === false && !force) return;
       const providerJobs = (s.jobs || []).filter(job => job.provider === name);
       const slotOwner = providerJobs.find(providerJobOccupiesSlot) || null;
       syncQueuedProviderBlockers(name, providerJobs, slotOwner);
@@ -4112,8 +4240,7 @@
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) {
-        target.status = 'queued';
-        target.stage = 'queued';
+        transitionJob(target, 'queued', { force: true, stage: 'queued', reason: 'provider-busy-defer' });
         target.queueNotice = text(reason).slice(0, 240);
         target.deferCount = deferCount;
         target.providerCooldownUntil = now() + cooldownMs;
@@ -4142,9 +4269,18 @@
       } else {
         // One active generation per web provider/account. Other tasks remain queued;
         // completion or a definite error opens the next task automatically.
-        scheduleNextQueuedProviderJob(provider, force ? 0 : 250);
+        scheduleNextQueuedProviderJob(provider, force ? 0 : 250, force);
       }
     }
+  }
+
+  function resumeQueuedProviderJobs() {
+    const s = getState();
+    if (s.settings.autoOpenTabs === false) return;
+    const providers = [...new Set((s.jobs || [])
+      .filter(job => job.status === 'queued' && job.provider !== 'ollama' && jobEpochIsCurrent(job))
+      .map(job => job.provider))];
+    providers.forEach(provider => scheduleNextQueuedProviderJob(provider, 250));
   }
 
   function openProviderTab(jobId, force = false) {
@@ -4210,7 +4346,7 @@
       updateState(next => {
         const target = next.jobs.find(item => item.id === jobId);
         if (target) {
-          if (!['sent', 'completed', 'cancelled', 'archived'].includes(target.status)) target.status = 'opening';
+          if (!['sent', 'completed', 'cancelled', 'archived'].includes(target.status)) transitionJob(target, 'opening', { force: true, reason: 'open-provider-tab' });
           target.stage = 'prepared';
           target.queueBlockedBy = '';
           target.queueBlockedReason = '';
@@ -4238,7 +4374,76 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
+  function responseContextLimit(job) {
+    const request = `${job?.deliverable || ''} ${job?.prompt || ''}`;
+    return /800|1200|900|1400|больш|полный|подроб/i.test(request) ? 12000 : 3500;
+  }
+
+  function validateProviderResponse(job, response) {
+    const value = String(response || '').trim();
+    const issues = [];
+    if (value.length < 2) issues.push({ code: 'empty-response', severity: 'error', message: 'Ответ пуст или слишком короткий для сохранения.' });
+    if (job?.responseTruncated || /\[AgentDesk: ответ сокращён|\[Ответ сокращён|\[AgentDesk: ЧАСТИЧНЫЙ/i.test(value)) {
+      issues.push({ code: 'truncated-response', severity: 'warning', message: 'Ответ обрезан или помечен как частичный; содержательную проверку нельзя считать завершённой.' });
+    }
+    if (value.length > responseContextLimit(job)) {
+      issues.push({ code: 'context-truncated', severity: 'warning', message: `Ответ длиннее лимита контекста координатора (${responseContextLimit(job)} символов); возможна потеря финала.` });
+    }
+    if (/^(?:We need|Let's design|I need to respond|The user's query)/i.test(value)) {
+      issues.push({ code: 'process-text', severity: 'warning', message: 'Текст похож на описание процесса мышления, а не на готовый результат.' });
+    }
+    if (/\bAGENTDESK_DONE\b/i.test(value) && value.replace(/\bAGENTDESK_DONE\b/ig, '').trim().length < 2) {
+      issues.push({ code: 'marker-only-response', severity: 'error', message: 'Ответ содержит только служебный маркер завершения.' });
+    }
+    return {
+      status: issues.some(issue => issue.severity === 'error') ? 'failed' : issues.length ? 'needs_review' : 'passed',
+      issues,
+      checkedAt: now()
+    };
+  }
+
+  function validationStatusLabel(validation) {
+    return ({
+      passed: 'Технически корректно',
+      needs_review: 'Требует проверки',
+      failed: 'Ошибка проверки'
+    })[validation?.status] || 'Не проверено';
+  }
+
+  function providerComposerMaxLength(editor) {
+    for (const attribute of ['maxlength', 'data-maxlength', 'data-max-length']) {
+      const value = Number(editor?.getAttribute?.(attribute));
+      if (Number.isFinite(value) && value > 0) return value;
+    }
+    return 0;
+  }
+
+  function validateProviderPrompt(job, content, editor) {
+    const value = String(content || '').trim();
+    const issues = [];
+    if (!value) issues.push({ code: 'empty-prompt', severity: 'error', message: 'Поручение пустое; отправка не выполнялась.' });
+    if (job && job.provider !== 'ollama' && !PROVIDERS[job.provider]) {
+      issues.push({ code: 'unknown-provider', severity: 'error', message: `Неизвестный исполнитель: ${job.provider}.` });
+    }
+    const maxLength = providerComposerMaxLength(editor);
+    if (maxLength > 0 && value.length > maxLength) {
+      issues.push({ code: 'prompt-too-long', severity: 'error', message: `Длина поручения ${value.length} превышает лимит поля сайта ${maxLength}. Отправка не выполнялась; сократи поручение.` });
+    }
+    return { ok: issues.length === 0, issues, maxLength };
+  }
+
   function setJobStatus(jobId, status, response = '') {
+    if (status === 'completed') {
+      const jobForValidation = getState().jobs.find(item => item.id === jobId);
+      const validation = validateProviderResponse(jobForValidation, response);
+      if (validation.status === 'failed') {
+        setJobError(jobId, validation.issues[0]?.message || 'Ответ не прошёл техническую проверку.', {
+          manualCapturePending: true,
+          manualCaptureReason: 'response-validation-failed'
+        });
+        return;
+      }
+    }
     let batchId = '';
     let provider = '';
     let changed = false;
@@ -4248,7 +4453,8 @@
       if (['cancelled', 'archived'].includes(job.status) && status !== job.status) return;
       batchId = job.batchId;
       provider = job.provider;
-      job.status = status;
+      if (!transitionJob(job, status, { reason: `status:${status}` })) return;
+      if (status === 'completed') job.validation = validateProviderResponse(job, response);
       if (status === 'sent') job.stage = 'send_confirmed';
       else if (status === 'generating') job.stage = 'generating';
       else if (status === 'completed') job.stage = 'response_saved';
@@ -4306,6 +4512,15 @@
     showTextDialog(`Контекст: ${job.title}`, job.prompt, subtitle);
   }
 
+  function batchValidationSummary(jobs) {
+    const validated = (jobs || []).filter(job => job.validation);
+    if (!validated.length) return '';
+    const counts = { passed: 0, needs_review: 0, failed: 0 };
+    validated.forEach(job => { counts[job.validation.status] = (counts[job.validation.status] || 0) + 1; });
+    const issues = validated.flatMap(job => (job.validation.issues || []).map(issue => `${job.title}: ${issue.message}`)).slice(0, 4);
+    return `ТЕХНИЧЕСКАЯ ПРОВЕРКА: корректно ${counts.passed || 0}; требует проверки ${counts.needs_review || 0}; ошибок ${counts.failed || 0}.${issues.length ? ` Замечания: ${issues.join(' | ')}` : ''}`;
+  }
+
   function buildBatchStatusPrompt(batchId, reviewWasEnabledButNoAnswers = false) {
     const s = getState();
     const jobs = s.jobs.filter(job => job.batchId === batchId);
@@ -4320,6 +4535,7 @@
       'AgentDesk: завершён сбор ответов параллельных исполнителей.',
       `ИСХОДНАЯ ЗАДАЧА: ${jobs[0]?.summary || 'см. предыдущий запрос пользователя'}`,
       `ИТОГ: получено ${completed.length} из ${jobs.length} ответов; не получено ${notAnswered.length}; ошибок/отмен: ${failed.length}.`,
+      batchValidationSummary(jobs),
       completed.length ? `ОТВЕТИЛИ: ${completed.map(job => `${PROVIDERS[job.provider]?.label || job.provider} — ${job.title}`).join('; ')}.` : 'ПОЛУЧЕННЫХ ОТВЕТОВ НЕТ.',
       notAnswered.length ? `НЕ ОТВЕТИЛИ: ${notAnswered.map(job => `${PROVIDERS[job.provider]?.label || job.provider} — ${job.title} (${job.error || statusLabel(job)})`).join('; ')}.` : 'ВСЕ ИСПОЛНИТЕЛИ ОТВЕТИЛИ.',
       `Сообщи пользователю краткий статус: сколько исполнителей ответили, сколько нет и какие именно. ${handlingInstruction} Не запускай субагентов повторно и не создавай новый блок dispatch.`,
@@ -4338,9 +4554,9 @@
     // ChatGPT to review an empty result set as if agents had completed work.
     if (!completed.length) return buildBatchStatusPrompt(targetBatchId, true);
     const summary = completed.find(job => job.summary)?.summary || batchJobs.find(job => job.summary)?.summary || '';
-    const compactResponse = value => {
+    const compactResponse = (value, job) => {
       const raw = text(value);
-      const limit = 3500;
+      const limit = responseContextLimit(job);
       return raw.length > limit ? `${raw.slice(0, limit)}\n[Ответ сокращён до ${limit} символов для экономии контекста.]` : raw;
     };
     return [
@@ -4354,9 +4570,11 @@
       s.project.requirements ? `ОБЯЗАТЕЛЬНЫЕ ТРЕБОВАНИЯ:\n${s.project.requirements}` : '',
       s.project.includeContext && s.project.context ? `КОНТЕКСТ:\n${s.project.context}` : '',
       `СТАТУС ПАРТИИ: получено ${completed.length} из ${batchJobs.length}; не получено ${batchJobs.length - completed.length}.`,
-      ...completed.map(job => `\n--- ${PROVIDERS[job.provider]?.label || job.provider} / ${job.title} ---\n${compactResponse(job.response)}`),
+      batchValidationSummary(batchJobs),
+      ...completed.map(job => `\n--- ${PROVIDERS[job.provider]?.label || job.provider} / ${job.title} ---\n${compactResponse(job.response, job)}`),
       batchJobs.some(job => !((job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) && text(job.response))) ? `НЕ ПОЛУЧЕНЫ: ${batchJobs.filter(job => !((job.status === 'completed' || (job.status === 'archived' && job.archivedFromStatus === 'completed')) && text(job.response))).map(job => `${PROVIDERS[job.provider]?.label || job.provider}: ${job.title} (${statusLabel(job)}${job.error ? `: ${job.error}` : ''})`).join('; ')}.` : '',
       'Не утверждай, что все исполнители ответили, если это не подтверждено статусами и сохранёнными текстами. Не пытайся восполнять отсутствующие ответы догадками.',
+      'Если техническая проверка отмечает обрезанный, частичный или процессный ответ, явно укажи это и не называй результат идеальным или полностью проверенным.',
       'Сначала дай краткий статус по всем исполнителям, затем собственную проверку и единый окончательный ответ. Не выводи служебный JSON.',
       `${batchConfirmationMarker(targetBatchId)} (служебная метка, не упоминать в ответе).`
     ].filter(Boolean).join('\n\n');
@@ -4504,7 +4722,10 @@
     const url = (s.settings.ollamaUrl || OLLAMA_URL).replace(/\/$/, '');
     updateState(next => {
       const item = next.jobs.find(entry => entry.id === jobId);
-      if (item) { item.status = 'sent'; item.sentAt = now(); item.updatedAt = now(); }
+      if (item) {
+        transitionJob(item, 'sent', { force: true, reason: 'ollama-request' });
+        item.sentAt = now(); item.updatedAt = now();
+      }
     });
     const requestHandle = gmRequest({
       method: 'POST', url: `${url}/api/chat`, headers: { 'Content-Type': 'application/json' }, timeout: 180000,
@@ -4528,7 +4749,8 @@
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target && ['queued', 'opening', 'tab_ready'].includes(target.status)) {
-        target.status = 'tab_ready'; target.providerReadyAt = now(); target.updatedAt = now();
+        transitionJob(target, 'tab_ready', { force: true, reason: 'provider-ready' });
+        target.providerReadyAt = now(); target.updatedAt = now();
       }
       next.diagnostics = { ...(next.diagnostics || {}), providerAttachedAt: now(), providerName, providerTaskId: taskId };
       next.lastHumanStatus = `AgentDesk подключился к ${PROVIDERS[providerName]?.label || providerName}; запускаю автоматическую отправку.`;
@@ -4540,7 +4762,8 @@
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target && !['sent', 'completed', 'cancelled', 'archived'].includes(target.status)) {
-        target.status = 'prompt_inserted'; target.promptInsertedAt = now(); target.updatedAt = now();
+        transitionJob(target, 'prompt_inserted', { force: true, reason: 'prompt-inserted' });
+        target.promptInsertedAt = now(); target.updatedAt = now();
       }
       next.lastHumanStatus = 'Поручение вставлено в поле сайта и готовится к автоматической отправке.';
     });
@@ -4637,7 +4860,7 @@
     // Upgrade recovery: older versions did not persist activeTaskId. If this
     // provider has exactly one task waiting for manual-send recovery, reattach
     // to it even when the SPA removed agentdesk_task from the current URL.
-    const recoveryCutoff = now() - 20 * 60 * 1000;
+    const recoveryCutoff = now() - 24 * 60 * 60 * 1000;
     const recoverable = getState().jobs.filter(job => job.provider === providerName &&
       job.status === 'error' && job.manualCapturePending &&
       Number(job.manualCaptureAt || job.updatedAt || job.createdAt || 0) >= recoveryCutoff
@@ -4893,7 +5116,7 @@
       '[class*="user-message" i]', '[class*="user-query" i]',
       '[class*="ds-message" i]', '[class*="message-item" i]',
       '[class*="message-content" i]', '[class*="chat-message" i]',
-      '[data-testid*="message" i]', 'div[dir="auto"]', 'article', 'p'
+      '[data-message-id]', '[data-testid*="message" i]', '[class*="message" i]', 'div[dir="auto"]', 'article', 'p'
     ];
     const candidates = queryProviderElements(selectors).filter(node => {
       if (!node || excluded.has(node) || isInsideProviderHelper(node)) return false;
@@ -5019,7 +5242,7 @@
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) {
-        target.status = 'sent';
+        transitionJob(target, 'sent', { force: true, reason: 'manual-send-detected' });
         target.error = '';
         target.manualCapturePending = false;
         target.manualCaptureReason = '';
@@ -5244,6 +5467,26 @@
     return navigator.clipboard.readText();
   }
 
+  function providerComposerKind(editor) {
+    if (!editor) return 'not-found';
+    if (String(editor.tagName || '').toUpperCase() === 'TEXTAREA') return 'textarea';
+    if (String(editor.tagName || '').toUpperCase() === 'INPUT') return 'input';
+    if (editor.isContentEditable || editor.getAttribute?.('contenteditable') === 'true') return 'contenteditable';
+    return 'other';
+  }
+
+  function recordProviderComposerInsertion(mode, ok, note = '') {
+    updateState(next => {
+      next.diagnostics = {
+        ...(next.diagnostics || {}),
+        providerComposerInsertMode: mode,
+        providerComposerInsertOk: Boolean(ok),
+        providerComposerInsertNote: note,
+        providerComposerInsertAt: now()
+      };
+    }, false);
+  }
+
   function findProviderComposer() {
     const preferred = queryProviderElements(['textarea#chat-input', '#chat-input']).find(node => {
       const rect = node.getBoundingClientRect?.();
@@ -5264,22 +5507,37 @@
 
   function fillProviderComposer(value, taskId = providerTaskId) {
     const editor = findProviderComposer();
-    if (!editor) { saveStatus('Не нашёл поле ввода сайта. Используй «Скопировать поручение» и вставь текст вручную.', true); return false; }
+    if (!editor) {
+      recordProviderComposerInsertion('not-found', false, 'Composer element not found');
+      saveStatus('Не нашёл поле ввода сайта. Используй «Скопировать поручение» и вставь текст вручную.', true);
+      return false;
+    }
     const content = String(value || '');
+    const kind = providerComposerKind(editor);
+    const promptValidation = validateProviderPrompt({ provider: providerName }, content, editor);
+    if (!promptValidation.ok) {
+      const message = promptValidation.issues[0]?.message || 'Поручение не прошло проверку поля ввода.';
+      recordProviderComposerInsertion(kind, false, message);
+      setJobError(taskId, message, { manualCapturePending: false });
+      saveStatus(message, true);
+      return false;
+    }
     editor.focus();
-    if ('value' in editor && typeof editor.value === 'string') {
-      const proto = editor.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    let method = kind;
+    if (kind === 'textarea' || kind === 'input') {
+      method = 'native-value-setter';
+      const proto = kind === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
       if (setter) setter.call(editor, content); else editor.value = content;
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: content }));
       editor.dispatchEvent(new Event('change', { bubbles: true }));
-    } else {
+    } else if (kind === 'contenteditable') {
+      method = 'contenteditable-execCommand';
       let inserted = false;
       let inputObserved = false;
       const observeInput = () => { inputObserved = true; };
       editor.addEventListener('input', observeInput, true);
       try {
-        editor.focus();
         const range = document.createRange?.();
         if (range) { range.selectNodeContents(editor); const selection = window.getSelection?.(); selection?.removeAllRanges(); selection?.addRange(range); }
         document.execCommand('selectAll', false, null);
@@ -5290,13 +5548,27 @@
         editor.removeEventListener('input', observeInput, true);
       }
       if (!inserted) {
+        recordProviderComposerInsertion(method, false, 'execCommand did not insert text');
         saveStatus('Браузер не подтвердил безопасную вставку в редактор сайта. Поле не изменено принудительно; используй «Скопировать поручение» и вставь текст вручную.', true);
         return false;
       }
-      if (!inputObserved) editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: content }));
+      if (!inputObserved) {
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: content }));
+        method = 'contenteditable-execCommand-synthetic-input';
+      }
+    } else {
+      const message = `Неподдерживаемый тип поля ввода: ${kind}. Отправка не выполнялась.`;
+      recordProviderComposerInsertion(kind, false, message);
+      saveStatus(message, true);
+      return false;
     }
-    const actual = composerText(findProviderComposer());
-    if (normalizedMessage(actual) !== normalizedMessage(content)) {
+    const actualEditor = findProviderComposer();
+    const actual = composerText(actualEditor);
+    const sameKind = providerComposerKind(actualEditor) === kind;
+    const sameElement = actualEditor === editor;
+    const ok = sameKind && normalizedMessage(actual) === normalizedMessage(content);
+    recordProviderComposerInsertion(method, ok, ok ? (sameElement ? '' : 'Composer node was replaced; text verified') : sameKind ? 'Text mismatch after insertion' : 'Composer kind changed after insertion');
+    if (!ok) {
       saveStatus('Не удалось подтвердить вставку поручения в поле сайта. Текст сохранён в карточке — скопируй его и вставь вручную.', true);
       return false;
     }
@@ -5339,6 +5611,10 @@
       host: location.hostname,
       composerFound: Boolean(composer),
       composerTag: String(composer?.tagName || '').toLowerCase(),
+      composerKind: providerComposerKind(composer),
+      composerMaxLength: providerComposerMaxLength(composer),
+      composerValueType: typeof composer?.value,
+      composerIsConnected: Boolean(composer?.isConnected),
       composerId: text(composer?.id).slice(0, 80),
       composerClass: String(composer?.className?.baseVal || composer?.className || '').slice(0, 120),
       composerRole: text(composer?.getAttribute?.('role')),
@@ -5499,7 +5775,11 @@
     const job = getState().jobs.find(item => item.id === taskId);
     const content = text(promptText);
     const followup = options.followup === true;
-    if (!job || !content) { saveStatus('Поручение пустое или уже удалено.', true); return false; }
+    if (!job) { saveStatus('Поручение уже удалено.', true); return false; }
+    if (!content) {
+      setJobError(taskId, 'Поручение пустое; отправка не выполнялась.', { manualCapturePending: false });
+      return false;
+    }
     if (!jobEpochIsCurrent(job)) {
       setJobError(taskId, 'Задание принадлежит предыдущей эпохе и не будет отправлено. Очистка истории заблокировала старые операции.');
       return false;
@@ -5509,6 +5789,11 @@
     } else if (['send_requested', 'sent', 'generating', 'completed', 'error', 'cancelled', 'archived', 'iterating'].includes(job.status)) return false;
     const editor = findProviderComposer();
     if (!editor) return false;
+    const promptValidation = validateProviderPrompt(job, content, editor);
+    if (!promptValidation.ok) {
+      setJobError(taskId, promptValidation.issues[0]?.message || 'Поручение не прошло проверку поля ввода.', { manualCapturePending: false });
+      return false;
+    }
     const currentText = composerText(editor);
     if (!followup && currentText && normalizedMessage(currentText) !== normalizedMessage(content)) {
       saveStatus('Поле чата содержит другой текст. Не перезаписываю его.', true);
@@ -5526,16 +5811,22 @@
     const baselinePromptNodes = baselinePromptAnchor?.node ? [baselinePromptAnchor.node] : [];
     const baselineUsers = baselineUserNodes.map(node => normalizedMessage(providerNodeText(node)));
     if (!providerCaptureState || providerCaptureState.taskId !== taskId) {
-      providerCaptureState = { taskId, baseline: new Map(getProviderAssistantNodes().map(node => [node, providerNodeText(node)])), startedAt: 0, firstTextAt: 0, lastText: '', stableTicks: 0, sendBaselineUserCount: baselineUsers.length, sendBaselineUserTexts: baselineUsers.slice(), sendBaselineRouteKey: providerRouteKey(), sendIssued: false, seenGeneratingSignal: false, seenSendControlBusy: false };
+      providerCaptureState = { taskId, baseline: new Map(getProviderAssistantNodes().map(node => [node, providerNodeText(node)])), startedAt: 0, firstTextAt: 0, lastText: '', stableTicks: 0, sendBaselineUserCount: baselineUsers.length, sendBaselineUserTexts: baselineUsers.slice(), sendBaselineRouteKey: providerRouteKey(), composerKind: providerComposerKind(editor), composerMaxLength: providerComposerMaxLength(editor), promptLength: content.length, sendIssued: false, seenGeneratingSignal: false, seenSendControlBusy: false };
     }
     if (providerCaptureState.sendIssued) return false;
+    providerCaptureState.composerKind = providerComposerKind(editor);
+    providerCaptureState.composerMaxLength = providerComposerMaxLength(editor);
+    providerCaptureState.promptLength = content.length;
     providerCaptureState.sendBaselineUserCount = baselineUsers.length;
     providerCaptureState.sendBaselineUserTexts = baselineUsers.slice();
     providerCaptureState.sendBaselineUserNodes = [...new Set([...baselineUserNodes, ...baselinePromptNodes])];
     providerCaptureState.sendBaselineRouteKey = providerRouteKey();
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
-      if (target) { target.status = 'send_requested'; target.stage = 'send_attempted'; target.sendRequestedAt = now(); target.updatedAt = now(); target.error = ''; }
+      if (target) {
+        transitionJob(target, 'send_requested', { force: true, reason: 'send-attempted' });
+        target.sendRequestedAt = now(); target.updatedAt = now(); target.error = '';
+      }
       next.lastHumanStatus = `${PROVIDERS[providerName]?.label || providerName}: текст подготовлен; ожидаю активации штатной кнопки отправки.`;
     });
 
@@ -5657,10 +5948,27 @@
           saveStatus(`${PROVIDERS[providerName]?.label || providerName}: отправка подтверждена. Ожидаю и автоматически забираю ответ.`);
           return;
         }
-        if (attempts > 0 && now() - sentAt < 30000) { window.setTimeout(() => verify(attempts - 1), 350); return; }
+        if (attempts > 0 && now() - sentAt < 45000) { window.setTimeout(() => verify(attempts - 1), 350); return; }
         const finalEditorValue = composerText(findProviderComposer());
         const finalRouteChanged = Boolean(providerCaptureState?.sendBaselineRouteKey && providerRouteKey() !== providerCaptureState.sendBaselineRouteKey);
-        updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), providerSendVerification: { composerClearedAfterSend: !finalEditorValue, composerLengthAfterSend: finalEditorValue.length, semanticUserNodeCount: userNodes.length, routeChanged: finalRouteChanged, promptMatchMethod: matched?.method || 'not-found', checkedAt: now() } }; }, false);
+        updateState(next => {
+          const capture = providerCaptureState;
+          const finalEditor = findProviderComposer();
+          next.diagnostics = {
+            ...(next.diagnostics || {}),
+            providerSendVerification: {
+              composerClearedAfterSend: !finalEditorValue,
+              composerLengthAfterSend: finalEditorValue.length,
+              composerKind: capture?.composerKind || providerComposerKind(finalEditor),
+              composerMaxLength: capture?.composerMaxLength || providerComposerMaxLength(finalEditor),
+              promptLength: capture?.promptLength || 0,
+              semanticUserNodeCount: userNodes.length,
+              routeChanged: finalRouteChanged,
+              promptMatchMethod: matched?.method || 'not-found',
+              checkedAt: now()
+            }
+          };
+        }, false);
         persistProviderInspection('send-not-confirmed');
         recordDiagnosticEvent('send_not_confirmed', { jobId: taskId, provider: providerName, status: 'manualCapturePending', message: `Нажатие выполнено, но точное сообщение в истории не найдено; поле ${finalEditorValue ? 'не пустое' : 'очищено'}, смена маршрута: ${finalRouteChanged ? 'да' : 'нет'}. Повторная отправка запрещена во избежание дубля.` });
         setJobError(taskId, 'Сайт не подтвердил отправку: сообщение не появилось в истории. Повторно автоматически не отправляю во избежание дубля; требуется проверить сайт и отправить вручную.', {
@@ -5669,7 +5977,7 @@
         });
         renderProviderWidget(taskId);
       };
-      window.setTimeout(() => verify(85), 350);
+      window.setTimeout(() => verify(120), 350);
     };
     trySend(40);
     return true;
@@ -5840,15 +6148,17 @@
     return Math.max(1, Math.min(5, Number(job?.maxIterations || configured) || 3));
   }
 
-  function buildProviderFollowupPrompt(job, response, nextIteration, maxIterations) {
+  function buildProviderFollowupPrompt(job, response, nextIteration, maxIterations, validation = null) {
+    const issues = (validation?.issues || []).map(issue => `${issue.severity}: ${issue.message}`);
     return [
       `AGENTDESK_ITERATION=${nextIteration}/${maxIterations}`,
       'Проверь свой предыдущий ответ на ошибки, неполноту и противоречия.',
+      issues.length ? `ТЕХНИЧЕСКИЕ ЗАМЕЧАНИЯ К ПРЕДЫДУЩЕМУ ОТВЕТУ:\n${issues.join('\n')}` : '',
       'Если исправления не нужны, ответь ровно: AGENTDESK_DONE',
       'Если исправления нужны, верни улучшенный полный ответ без комментариев о процессе.',
       `ИСХОДНОЕ ПОРУЧЕНИЕ:\n${text(job.prompt).slice(0, 12000)}`,
       `ПРЕДЫДУЩИЙ ОТВЕТ:\n${text(response).slice(0, 12000)}`
-    ].join('\n\n');
+    ].filter(Boolean).join('\n\n');
   }
 
   function startProviderFollowup(taskId, promptText) {
@@ -5886,21 +6196,23 @@
     const settings = getState().settings;
     const maxIterations = providerIterationLimit(job);
     const currentIteration = Math.max(1, Number(job.iteration || 1) || 1);
+    const validation = validateProviderResponse(job, response);
     const done = /\bAGENTDESK_DONE\b/i.test(response);
     const unchanged = Boolean(job.response && normalizedMessage(job.response) === normalizedMessage(response));
     const canContinue = settings.autoIterateAgents === true && currentIteration < maxIterations && !done && !unchanged;
     if (canContinue) {
       const nextIteration = currentIteration + 1;
-      const followupPrompt = buildProviderFollowupPrompt(job, response, nextIteration, maxIterations);
+      const followupPrompt = buildProviderFollowupPrompt(job, response, nextIteration, maxIterations, validation);
       updateState(next => {
         const target = next.jobs.find(item => item.id === taskId);
         if (!target) return;
+        target.validation = validation;
         target.response = response;
         target.responseHistory = Array.isArray(target.responseHistory) ? target.responseHistory : [];
         target.responseHistory.push({ at: now(), text: response, iteration: currentIteration });
         target.responseHistory = target.responseHistory.slice(-5);
         target.iteration = nextIteration;
-        target.status = 'iterating';
+        transitionJob(target, 'iterating', { force: true, reason: 'agent-followup' });
         target.pendingFollowup = followupPrompt;
         target.error = '';
         target.updatedAt = now();
@@ -5920,11 +6232,23 @@
       finalResponse = withoutMarker || job.response || response;
     }
     if (unchanged && job.response) finalResponse = job.response;
-    setJobStatus(taskId, 'completed', finalResponse);
-    if (response.length > 24000) updateState(next => {
+    const finalValidation = validateProviderResponse(job, finalResponse);
+    if (finalValidation.status === 'failed') {
+      setJobError(taskId, finalValidation.issues[0]?.message || 'Ответ не прошёл техническую проверку.', {
+        manualCapturePending: true,
+        manualCaptureReason: 'response-validation-failed'
+      });
+      return;
+    }
+    const truncated = response.length > 24000;
+    const savedResponse = truncated
+      ? `${finalResponse.slice(0, 24000)}\n\n[AgentDesk: ответ сокращён до 24000 символов; хвост не сохранён.]`
+      : finalResponse;
+    if (truncated) updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) { target.responseTruncated = true; target.responseOriginalLength = response.length; target.updatedAt = now(); }
     }, false);
+    setJobStatus(taskId, 'completed', savedResponse);
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) { target.iteration = currentIteration; target.autoIterateCompleted = settings.autoIterateAgents === true; target.pendingFollowup = ''; target.updatedAt = now(); }
@@ -5979,7 +6303,10 @@
     if (generating && response && job.status !== 'generating') setJobStatus(capture.taskId, 'generating');
     else if (!generating && job.status === 'generating') updateState(next => {
       const target = next.jobs.find(item => item.id === capture.taskId);
-      if (target && target.status === 'generating') { target.status = 'sent'; target.updatedAt = now(); }
+      if (target && target.status === 'generating') {
+        transitionJob(target, 'sent', { reason: 'generation-finished' });
+        target.updatedAt = now();
+      }
     });
     if (response) {
       if (response === capture.lastText) capture.stableTicks += 1;
@@ -6010,7 +6337,7 @@
         updateState(next => {
           const target = next.jobs.find(item => item.id === capture.taskId);
           if (target) {
-            target.status = 'error';
+            transitionJob(target, 'error', { force: true, stage: 'UNKNOWN', reason: 'response-watchdog' });
             target.error = partialError;
             target.response = `${response}\n\n[AgentDesk: ЧАСТИЧНЫЙ ОТВЕТ — завершение генерации не подтверждено.]`;
             target.partialResponse = true;
@@ -6055,7 +6382,7 @@
     updateState(next => {
       const target = next.jobs.find(item => item.id === taskId);
       if (target) {
-        target.status = 'sent';
+        transitionJob(target, 'sent', { force: true, reason: 'manual-send-confirmed' });
         target.providerSendConfirmed = true;
         target.providerSendConfirmedAt = now();
         target.providerPromptMatchMethod = 'manual-confirmation';
@@ -6148,7 +6475,7 @@
       saveStatus('Поручение сохранено. Можно вставить его или отправить одной кнопкой.');
     }, 'secondary small'));
     promptRow.append(btn('Вставить', () => fillProviderComposer(prompt.value, job.id), 'quiet small'));
-    promptRow.append(btn('Повторить попытку отправки', () => { const current = getState().jobs.find(item => item.id === job.id); if (current && ['error', 'prompt_inserted', 'tab_ready'].includes(current.status)) { stopProviderResponseCapture(); if (providerCaptureState?.taskId === job.id) providerCaptureState = null; updateState(next => { const target = next.jobs.find(item => item.id === job.id); if (target) { target.status = 'tab_ready'; target.error = ''; } }); fillAndSendProviderPrompt(job.id, prompt.value, false); } }, 'primary small'));
+    promptRow.append(btn('Повторить попытку отправки', () => { const current = getState().jobs.find(item => item.id === job.id); if (current && ['error', 'prompt_inserted', 'tab_ready'].includes(current.status)) { stopProviderResponseCapture(); if (providerCaptureState?.taskId === job.id) providerCaptureState = null; updateState(next => { const target = next.jobs.find(item => item.id === job.id); if (target) { transitionJob(target, 'tab_ready', { force: true, reason: 'manual-retry' }); target.error = ''; } }); fillAndSendProviderPrompt(job.id, prompt.value, false); } }, 'primary small'));
     card.append(promptRow);
 
     const followup = make('textarea', { className: 'ad-provider-result', placeholder: 'Уточнение к этому же чату: что перепроверить, исправить или дополнить?' });
@@ -6165,6 +6492,10 @@
       copyToClipboard(targeted, 'Уточнение скопировано. Вставь его в этот же чат исполнителя и отправь.');
     }, 'secondary full'));
 
+    if (job.validation) {
+      const validationText = [validationStatusLabel(job.validation), ...(job.validation.issues || []).map(issue => issue.message)].filter(Boolean).join(' · ');
+      card.append(make('div', { className: `ad-callout ${job.validation.status === 'passed' ? '' : 'warn'}`, text: `Проверка: ${validationText}` }));
+    }
     if (job.response) {
       card.append(make('div', { className: 'ad-label', text: `Ответ ${PROVIDERS[job.provider]?.label || job.provider}` }));
       card.append(make('div', { className: 'ad-provider-answer', text: job.response }));
@@ -6256,7 +6587,7 @@
         limit = 90000; since = Number(job.promptInsertedAt || job.updatedAt || 0);
         reason = 'Поручение осталось в поле ввода и не было отправлено.';
       } else if (job.status === 'send_requested') {
-        limit = 45000; since = Number(job.sendRequestedAt || job.updatedAt || 0);
+        limit = 75000; since = Number(job.sendRequestedAt || job.updatedAt || 0);
         reason = 'Не удалось подтвердить отправку поручения в интерфейсе сайта.';
       } else if (job.status === 'sent' || job.status === 'generating' || job.status === 'iterating') {
         limit = job.provider === 'ollama' ? 195000 : 13 * 60 * 1000;
@@ -6339,6 +6670,7 @@
     applyAutomationDefaults130();
     listenState();
     recoverStaleJobs();
+    resumeQueuedProviderJobs();
     if (!jobWatchdogTimer) jobWatchdogTimer = window.setInterval(recoverStaleJobs, 15000);
     updateState(next => { next.diagnostics = { ...(next.diagnostics || {}), chatAttachedAt: now() }; }, false);
     const mounted = mountShadowHost('agentdesk-chat-host');
